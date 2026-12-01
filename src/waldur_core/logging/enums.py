@@ -277,6 +277,9 @@ class EventType(StrEnum):
     PROPOSAL_DOCUMENT_REMOVED = "proposal_document_removed"
     PROPOSAL_DECISION_REOPENED = "proposal_decision_reopened"
     PROPOSAL_REJECTED_AT_ROUND_COMPLETION = "proposal_rejected_at_round_completion"
+    PROPOSAL_RETURNED = "proposal_returned"
+    PROPOSAL_RETURN_EXTENDED = "proposal_return_extended"
+    PROPOSAL_STALE_DELETED = "proposal_stale_deleted"
     PROPOSAL_WORKFLOW_ADVANCED = "proposal_workflow_advanced"
     ROUND_CLOSED = "round_closed"
     ROUND_DECISION_STARTED = "round_decision_started"
@@ -398,6 +401,7 @@ class EventType(StrEnum):
     RESOURCE_UPDATE_SUCCEEDED = "resource_update_succeeded"
     RESTRICT_MEMBERS = "restrict_members"
     REVIEW_CANCELED = "review_canceled"
+    REVIEW_RETURNED = "review_returned"
     REVIEWER_WORKLOAD_LIMIT_OVERRIDDEN = "reviewer_workload_limit_overridden"
     ROLE_CLONED = "role_cloned"
     ROLE_CONCEALED = "role_concealed"
@@ -672,6 +676,9 @@ EVENT_GROUP_MAPPING = {
         EventType.PROPOSAL_DRAFT_CARRIED_OVER,
         EventType.PROPOSAL_DECISION_REOPENED,
         EventType.PROPOSAL_REJECTED_AT_ROUND_COMPLETION,
+        EventType.PROPOSAL_RETURNED,
+        EventType.PROPOSAL_RETURN_EXTENDED,
+        EventType.PROPOSAL_STALE_DELETED,
         EventType.PROPOSAL_WORKFLOW_ADVANCED,
         EventType.ROUND_CLOSED,
         EventType.ROUND_DECISION_STARTED,
@@ -906,6 +913,7 @@ EVENT_GROUP_MAPPING = {
     ],
     EventGroup.REVIEW: [
         EventType.REVIEW_CANCELED,
+        EventType.REVIEW_RETURNED,
     ],
     EventGroup.SSH: [
         EventType.SSH_KEY_CREATION_SUCCEEDED,

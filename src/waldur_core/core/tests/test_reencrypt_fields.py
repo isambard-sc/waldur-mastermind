@@ -205,12 +205,15 @@ class EncryptedFieldDiscoveryTest(SimpleTestCase):
         self.assertEqual(
             _labels(encrypted_scalar_fields()),
             {
+                "ai_reporting.HarnessConnection.signing_private_key",
                 "marketplace.ResourceApiKey.key_ciphertext",
                 "matrix_chat.MatrixBotIdentity.access_token",
                 "matrix_chat.MatrixBotIdentity.cross_signing_seeds",
                 "matrix_chat.MatrixBotIdentity.pickle_key",
                 "matrix_chat.MatrixHistoryExport.data_key",
                 "matrix_chat.MatrixUserProfile.recovery_key",
+                "proposal_forms.FormbricksConnection.api_key",
+                "proposal_forms.FormbricksConnection.webhook_secret",
                 "structure.ServiceSettings.password",
                 "structure.ServiceSettings.token",
             },

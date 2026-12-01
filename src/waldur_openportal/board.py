@@ -9,6 +9,7 @@ from django.core.exceptions import ValidationError
 from django.utils import timezone
 
 from waldur_core.core.enums import ReviewStates
+from waldur_core.permissions import utils as permissions_utils
 from waldur_core.structure import models as structure_models
 from waldur_mastermind.invoices import models as invoice_models
 
@@ -17,6 +18,57 @@ from . import config, exceptions, models, utils
 logger = logging.getLogger(__name__)
 
 PROJECT_GRACE_PERIOD_DAYS = 30
+
+
+def _is_project_manager_role(role) -> bool:
+    """Whether the role is one the site counts as the project's manager."""
+    names = permissions_utils.project_manager_role_names()
+    return role.name in names or (
+        role.template_id is not None and role.template.name in names
+    )
+
+
+# An allocation increase smaller than this many credits, measured against the
+# credits last approved, is applied without review. It absorbs rounding
+# between the awarding portal and here, so a live award is never held
+# pending over a fraction of a credit.
+ALLOCATION_REVIEW_THRESHOLD = decimal.Decimal(1)
+
+
+def _allocation_places(allocation: openportal.Allocation) -> int:
+    """
+    The number of decimal places the awarding portal sent the allocation
+    size with: credits are compared at that precision.
+    """
+    try:
+        exponent = decimal.Decimal(str(allocation.size)).as_tuple().exponent
+    except (decimal.InvalidOperation, TypeError, ValueError):
+        return 0
+    return max(0, -exponent) if isinstance(exponent, int) else 0
+
+
+def _round_credits(credits: decimal.Decimal, places: int) -> decimal.Decimal:
+    return decimal.Decimal(credits).quantize(
+        decimal.Decimal(1).scaleb(-places), rounding=decimal.ROUND_HALF_UP
+    )
+
+
+def _is_live_award(managed_project: "models.ManagedProject") -> bool:
+    """
+    Whether the award runs a live project: attached to a project that is not
+    removed, and approved, or pending only for an allocation increase. Every
+    change to a live award except an allocation increase is applied without
+    review. A pending award with a project but no pending allocation (e.g.
+    waiting to be attached to an existing project) is not live.
+    """
+    project = managed_project.project
+    if project is None or project.is_removed:
+        return False
+    if managed_project.is_approved():
+        return True
+    return (
+        managed_project.is_pending() and managed_project.pending_allocation is not None
+    )
 
 
 def _trim_job(job, max_len: int = 256) -> str:
@@ -670,13 +722,21 @@ class OpenPortalBoard:
 
         today = date.today()
 
-        if (
-            details.end_date is not None
-            and details.end_date + timedelta(days=PROJECT_GRACE_PERIOD_DAYS) < today
-        ):
-            raise exceptions.ManagedProjectRejectedError(
-                f"End date {details.end_date} is in the past"
-            )
+        if details.end_date is not None:
+            is_new = not models.ManagedProject.objects.filter(
+                destination=str(self.destination()), identifier=str(identifier)
+            ).exists()
+            # A new award must still have time to run: one ending today or
+            # earlier could never be approved, so it would wait forever. An
+            # existing award keeps the grace allowance, so it can be extended.
+            if is_new and details.end_date <= today:
+                raise exceptions.ManagedProjectRejectedError(
+                    f"End date {details.end_date} is not in the future"
+                )
+            if details.end_date + timedelta(days=PROJECT_GRACE_PERIOD_DAYS) < today:
+                raise exceptions.ManagedProjectRejectedError(
+                    f"End date {details.end_date} is in the past"
+                )
 
         # Get (or create) the ManagedProject for the given project identifier
         managed_project, created = models.ManagedProject.objects.get_or_create(
@@ -850,10 +910,11 @@ class OpenPortalBoard:
                 f"ManagedProject for identifier {identifier} and destination {self.destination()} does not exist - recreating."
             )
 
-            if expired_end_date:
-                # no point creating a new project if the end date is already expired, just reject it
+            if new_details.end_date is not None and new_details.end_date <= today:
+                # no point recreating an award that has already ended: it
+                # could never be approved, so it would wait forever
                 raise exceptions.ManagedProjectRejectedError(
-                    f"End date {new_details.end_date} is in the past - cannot create project."
+                    f"End date {new_details.end_date} is not in the future - cannot create project."
                 )
 
             # recreate the project, but make sure to ask for approval
@@ -910,8 +971,13 @@ class OpenPortalBoard:
                 )
                 raise exceptions.ManagedProjectRejectedError()
 
+        # A live award gets every change applied; only an allocation increase
+        # waits for review (below). Anything else keeps the checks here.
+        is_live = _is_live_award(managed_project)
+
         if (
-            project_template.action_needs_approval()
+            not is_live
+            and project_template.action_needs_approval()
             and not managed_project.is_approved()
         ):
             logger.info(
@@ -926,7 +992,7 @@ class OpenPortalBoard:
             raise exceptions.ManagedProjectPendingError()
 
         # We can't do anything if the project is pending approval or canceled
-        if managed_project.is_pending():
+        if managed_project.is_pending() and not is_live:
             logger.warning(f"{identifier} is pending approval!")
 
             # We should update the project details to reflect the sent state
@@ -1031,7 +1097,7 @@ class OpenPortalBoard:
                 logger.debug(
                     f"Updating project start date from {project.start_date} to {details.start_date}"
                 )
-                project.start_date = new_details.start_date
+                project.start_date = details.start_date
                 update_fields.append("start_date")
 
         if details.end_date is not None:
@@ -1061,6 +1127,8 @@ class OpenPortalBoard:
             )
             raise exceptions.ManagedProjectRejectedError()
 
+        pending_increase = None
+
         if details.allocation is not None:
             new_credits = decimal.Decimal(
                 project_template.convert_to_credits(details.allocation)
@@ -1070,7 +1138,19 @@ class OpenPortalBoard:
             if new_credits < decimal.Decimal(0.0):
                 new_credits = decimal.Decimal(0.0)
 
-            if abs(new_credits - current_credits) > decimal.Decimal(0.0):
+            # Compare at the precision the awarding portal sent, so that
+            # rounding on either side is not taken for a change.
+            places = _allocation_places(details.allocation)
+            new_rounded = _round_credits(new_credits, places)
+            current_rounded = _round_credits(current_credits, places)
+
+            if managed_project.approved_credits is None:
+                # First sync since approval was tracked: what the project has
+                # now is what was approved.
+                managed_project.approved_credits = current_rounded
+                managed_project.save(update_fields=["approved_credits"])
+
+            if new_rounded != current_rounded:
                 logger.debug(
                     f"Allocation for project {identifier} has changed from {current_credits} to {new_credits}"
                 )
@@ -1086,57 +1166,89 @@ class OpenPortalBoard:
                     )
                     raise exceptions.ManagedProjectRejectedError()
 
-                # Only check credits if we are increasing the allocation
-                elif (
-                    new_credits - current_credits > decimal.Decimal(0.0)
-                    and project_template.action_needs_approval(
-                        allocation=float(new_credits)
-                    )
-                    and not force_approve
-                ):
-                    logger.debug(
-                        f"{identifier} with class {project_template} requires approval for allocation changes."
-                    )
-                    managed_project.set_needs_approval()
-                    raise exceptions.ManagedProjectPendingError()
-
-                logger.debug(
-                    f"Setting allocation {details.allocation} for project {identifier}"
+                # Only an increase of at least ALLOCATION_REVIEW_THRESHOLD over
+                # the credits last approved needs review. Measuring against
+                # the approved level, not the current one, stops a run of
+                # small increases adding up to an unreviewed large one.
+                needs_approval = project_template.action_needs_approval(
+                    allocation=float(new_credits)
+                )
+                needs_review = (
+                    not force_approve
+                    and new_rounded > current_rounded
+                    and new_rounded - managed_project.approved_credits
+                    >= ALLOCATION_REVIEW_THRESHOLD
+                    and needs_approval
                 )
 
-                # don't set credits for project's in the grace period
-                if project.is_in_grace_period:
-                    # The merged details were already saved above and now claim
-                    # an allocation the project does not have, so say so rather
-                    # than letting the two diverge silently.
-                    logger.warning(
-                        f"Project {identifier} is in its grace period (until "
-                        f"{project.end_date_with_grace}) - recorded allocation "
-                        f"{details.allocation} but leaving credits at "
-                        f"{current_credits}."
+                if needs_review:
+                    logger.info(
+                        f"{identifier} with class {project_template} requires approval for "
+                        f"the allocation increase from {current_rounded} to {new_rounded} credits."
                     )
-                    models.ManagedProjectAuditEntry.record(
-                        managed_project,
-                        models.ManagedProjectAuditEventType.DETAILS_UPDATED,
-                        note=(
-                            f"Allocation change to {details.allocation} was not "
-                            f"applied: project is in its grace period."
-                        ),
-                    )
+                    pending_increase = new_rounded
                 else:
-                    try:
-                        utils.set_project_credits(project, new_credits)
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to set allocation for project {identifier}: {e}"
+                    logger.debug(
+                        f"Setting allocation {details.allocation} for project {identifier}"
+                    )
+
+                    # don't set credits for project's in the grace period
+                    if project.is_in_grace_period:
+                        # The merged details were already saved above and now claim
+                        # an allocation the project does not have, so say so rather
+                        # than letting the two diverge silently.
+                        logger.warning(
+                            f"Project {identifier} is in its grace period (until "
+                            f"{project.end_date_with_grace}) - recorded allocation "
+                            f"{details.allocation} but leaving credits at "
+                            f"{current_credits}."
                         )
-                        managed_project.reject(
-                            utils.get_openportal_robot(),
-                            f"Failed to set allocation for project: {e}",
+                        models.ManagedProjectAuditEntry.record(
+                            managed_project,
+                            models.ManagedProjectAuditEventType.DETAILS_UPDATED,
+                            note=(
+                                f"Allocation change to {details.allocation} was not "
+                                f"applied: project is in its grace period."
+                            ),
                         )
-                        raise exceptions.ManagedProjectRejectedError(
-                            f"Failed to set allocation for project: {e}"
-                        )
+                    else:
+                        try:
+                            utils.set_project_credits(project, new_credits)
+                        except Exception as e:
+                            logger.error(
+                                f"Failed to set allocation for project {identifier}: {e}"
+                            )
+                            managed_project.reject(
+                                utils.get_openportal_robot(),
+                                f"Failed to set allocation for project: {e}",
+                            )
+                            raise exceptions.ManagedProjectRejectedError(
+                                f"Failed to set allocation for project: {e}"
+                            )
+
+                    if (force_approve or not needs_approval) and (
+                        new_rounded > managed_project.approved_credits
+                    ):
+                        managed_project.approved_credits = new_rounded
+                        managed_project.save(update_fields=["approved_credits"])
+
+        if pending_increase is not None:
+            if managed_project.pending_allocation != pending_increase:
+                managed_project.pending_allocation = pending_increase
+                managed_project.save(update_fields=["pending_allocation"])
+            managed_project.set_needs_approval(
+                comment=(
+                    f"Allocation increase to {pending_increase} credits "
+                    f"(approved: {managed_project.approved_credits}) needs approval."
+                )
+            )
+        elif managed_project.pending_allocation is not None:
+            # The increase that was waiting has been approved, applied or
+            # withdrawn: nothing else holds this live award.
+            managed_project.pending_allocation = None
+            managed_project.save(update_fields=["pending_allocation"])
+            if managed_project.is_pending():
+                managed_project.set_needs_approval(False)
 
         # Updating membership last, as we need to know the project is ok
         can_change_membership = details.can_change_membership()
@@ -1145,7 +1257,28 @@ class OpenPortalBoard:
         if details.members is not None:
             can_change_roles = details.can_change_roles()
 
-            # Add missing members; enforce roles only when we are authoritative.
+            # Remove members absent from the authoritative list first, so a
+            # role they held (a project's one manager, say) is free for the
+            # member taking it over.  Only done when the sender owns
+            # membership AND actually sent a list: members=None means "do not
+            # manage membership" and must never be read as an empty
+            # authoritative list, or every member of the project would be
+            # revoked by a partial update.
+            if not can_change_membership:
+                incoming_emails = {
+                    str(e).strip().lower() for e in details.members.keys()
+                }
+
+                for email in list(current_members.keys()):
+                    if email not in incoming_emails:
+                        logger.info(
+                            f"Removing {email} from project {project} "
+                            f"(not in authoritative member list)."
+                        )
+                        utils.remove_project_member(project, email)
+                        current_members.pop(email, None)
+
+            wanted = []
             for email, role in details.members.items():
                 # get_project_members() keys on the normalised address, so the
                 # incoming address has to be normalised the same way before it
@@ -1163,17 +1296,26 @@ class OpenPortalBoard:
                         f"— skipping member {email}."
                     )
                     continue
+                wanted.append((email, local_role))
 
+            # The project's manager last: when the award moves that role from
+            # one member to another (ONLY_ONE_PROJECT_MANAGER), the previous
+            # holder has to be moved to their new role before the new holder
+            # can be given it, whatever order the sender listed them in.
+            wanted.sort(key=lambda pair: _is_project_manager_role(pair[1]))
+
+            # Add missing members; enforce roles only when we are authoritative.
+            for email, local_role in wanted:
                 existing_role_name = current_members.get(email, None)
 
-                if existing_role_name is None:
-                    # Not a member yet — add regardless of control settings.
-                    # How they are added is a site policy: invite them and let
-                    # them accept, or grant the role outright. Either way the
-                    # pending state is reported back to the sending portal as
-                    # membership, so the award converges now rather than
-                    # whenever the user gets round to acting on it.
-                    try:
+                try:
+                    if existing_role_name is None:
+                        # Not a member yet — add regardless of control settings.
+                        # How they are added is a site policy: invite them and
+                        # let them accept, or grant the role outright. Either
+                        # way the pending state is reported back to the
+                        # sending portal as membership, so the award converges
+                        # now rather than whenever the user acts on it.
                         if constance_config.OPENPORTAL_MEMBERSHIP_SYNC_MODE == "direct":
                             utils.set_project_member_role(
                                 project=project,
@@ -1188,40 +1330,27 @@ class OpenPortalBoard:
                                 role=local_role,
                                 send_email=True,
                             )
-                    except ValidationError as e:
-                        # One member failing the role rules is not a reason to
-                        # abandon the rest of the award.
-                        logger.error(
-                            f"Cannot add {email} to project {project} "
-                            f"with role {local_role.name}: {e}"
+                    elif not can_change_roles and existing_role_name != local_role.name:
+                        # Member exists with wrong role and we are
+                        # authoritative on roles.
+                        utils.set_project_member_role(
+                            project=project,
+                            email=email,
+                            role=local_role,
+                            is_existing_member=True,
                         )
-                        continue
-                elif not can_change_roles and existing_role_name != local_role.name:
-                    # Member exists with wrong role and we are authoritative on roles.
-                    utils.set_project_member_role(
-                        project=project,
-                        email=email,
-                        role=local_role,
-                        is_existing_member=True,
+                except ValidationError as e:
+                    # One member failing the role rules is not a reason to
+                    # abandon the rest of the award.
+                    logger.error(
+                        f"Cannot give {email} the role {local_role.name} on "
+                        f"project {project}: {e}"
                     )
+                    continue
 
-            # Remove members absent from the authoritative list.  Only done
-            # when the sender owns membership AND actually sent a list:
-            # members=None means "do not manage membership" and must never be
-            # read as an empty authoritative list, or every member of the
-            # project would be revoked by a partial update.
-            if not can_change_membership:
-                incoming_emails = {
-                    str(e).strip().lower() for e in details.members.keys()
-                }
-
-                for email in list(current_members.keys()):
-                    if email not in incoming_emails:
-                        logger.info(
-                            f"Removing {email} from project {project} "
-                            f"(not in authoritative member list)."
-                        )
-                        utils.remove_project_member(project, email)
+        if pending_increase is not None:
+            # Everything else has been applied; only the increase waits.
+            raise exceptions.ManagedProjectPendingError()
 
         return managed_project.get_mapping()
 
@@ -1702,8 +1831,10 @@ class OpenPortalBoard:
         # project, intersected with the requested range - not every day in
         # the requested range, which may include days spent attached to a
         # different award (or to no award at all).
+        # The report is built from this project's usage alone, so only the
+        # days the award was attached to this project count.
         attached_ranges = utils.get_managed_project_attached_date_ranges(
-            managed_project, date_range.start_date, date_range.end_date
+            managed_project, date_range.start_date, date_range.end_date, project
         )
 
         if not attached_ranges:
@@ -1862,8 +1993,10 @@ class OpenPortalBoard:
         # project, intersected with the requested range - not every day in
         # the requested range, which may include days spent attached to a
         # different award (or to no award at all).
+        # As for usage: the snapshots are this project's, so only the days
+        # the award was attached to this project count.
         attached_ranges = utils.get_managed_project_attached_date_ranges(
-            managed_project, date_range.start_date, date_range.end_date
+            managed_project, date_range.start_date, date_range.end_date, project
         )
 
         if not attached_ranges:

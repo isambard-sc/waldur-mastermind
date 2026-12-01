@@ -136,6 +136,14 @@ AI_ASSISTANT_ENABLED_ROLES_CHOICES = [
     ("anonymous", "All users including anonymous"),
 ]
 
+# No "anonymous" option - ai_reporting has no anonymous/unauthenticated mode
+# at all, unlike the AI assistant above.
+AI_REPORTING_ENABLED_ROLES_CHOICES = [
+    ("disabled", "Disabled"),
+    ("staff", "Staff users"),
+    ("staff_and_support", "Staff and support users"),
+]
+
 NOTIFY_SYSTEM_CHOICES = [
     ("AdminAnnouncement", "AdminAnnouncement"),
     ("BroadcastMessage", "BroadcastMessage"),
@@ -366,6 +374,7 @@ CONSTANCE_CONFIG_CHOICES = {
     "SSH_KEY_ALLOWED_TYPES": SSH_KEY_TYPE_CHOICES,
     "ENABLED_REPORTING_SCREENS": REPORTING_SCREEN_CHOICES,
     "AI_ASSISTANT_ENABLED_ROLES": AI_ASSISTANT_ENABLED_ROLES_CHOICES,
+    "AI_REPORTING_ENABLED_ROLES": AI_REPORTING_ENABLED_ROLES_CHOICES,
     "MATRIX_EXTERNAL_LOGIN_METHOD": MATRIX_EXTERNAL_LOGIN_METHOD_CHOICES,
 }
 
@@ -564,7 +573,18 @@ CONSTANCE_CONFIG = {
     ),
     "ONLY_ONE_PROJECT_MANAGER": (
         False,
-        "If true, a project may have at most one active project manager (PROJECT.MANAGER).",
+        "If true, a project may have at most one active project manager "
+        "(PROJECT.MANAGER, or a role named in PROJECT_MANAGER_ROLES).",
+    ),
+    "PROJECT_MANAGER_ROLES": (
+        [],
+        "Names of project roles that count as the project's manager, besides "
+        "PROJECT.MANAGER, e.g. a custom 'PROJECT.LEAD'. Wherever Waldur looks "
+        "for a project's managers (notifications, order authors, "
+        "ONLY_ONE_PROJECT_MANAGER) holders of these count too. Their "
+        "permissions are their own; who may grant them is set by "
+        "PROJECT.CREATE_PERMISSION as for any role. Empty: only PROJECT.MANAGER.",
+        "list_field",
     ),
     "DEFAULT_IDP": (
         "",
@@ -957,6 +977,17 @@ CONSTANCE_CONFIG = {
         7,
         "How many days ahead the call manager dashboard looks for review "
         "deadlines. Past-due reviews are always included.",
+    ),
+    "PROPOSAL_STALE_DRAFT_REMINDER_DAYS": (
+        0,
+        "Days without changes after which a draft proposal's team is told it "
+        "will be deleted unless it is edited or submitted. 0 turns stale-draft "
+        "clean-up off. Drafts returned to their applicant are exempt.",
+    ),
+    "PROPOSAL_STALE_DRAFT_DELETION_DAYS": (
+        14,
+        "Days after that reminder, still without changes, at which the draft "
+        "is deleted and its team told.",
     ),
     # ORCID integration settings
     "ORCID_CLIENT_ID": (
@@ -1533,6 +1564,73 @@ CONSTANCE_CONFIG = {
         "or behavioural guidelines. Supports {assistant_name} and {organization} "
         "placeholders. Overridden by the active SystemPrompt record when set.",
         "text_field",
+    ),
+    # AI reporting settings (waldur_mastermind.ai_reporting - a separate feature from
+    # the AI Assistant above: a staff/support tool that asks a question and gets a
+    # report, not a conversational assistant. Harness lives in a separate repo,
+    # waldur-ai-harness; where it's reached is set through the API, not here -
+    # see models.HarnessConnection.)
+    "AI_REPORTING_ENABLED": (
+        False,
+        "Enable AI reporting.",
+    ),
+    "AI_REPORTING_ENABLED_ROLES": (
+        "staff_and_support",
+        "Controls which user roles can access AI reporting. 'disabled': No "
+        "one. 'staff': Staff users only. 'staff_and_support': Staff and "
+        "support users.",
+        "choice_field",
+    ),
+    "AI_REPORTING_NAME": (
+        "Isambard Reporting Assistant",
+        "Display name of the AI reporting assistant.",
+    ),
+    "AI_REPORTING_CUSTOM_INSTRUCTIONS": (
+        "",
+        "Additional instructions added to the AI reporting system prompt.",
+        "text_field",
+    ),
+    "AI_REPORTING_LINK_DOMAINS": (
+        "",
+        "Domains whose links in AI reporting answers are clickable, "
+        "comma-separated, e.g. 'docs.isambard.ac.uk, bristol.ac.uk'. "
+        "Subdomains are included. Other links are shown as text.",
+    ),
+    "AI_REPORTING_HISTORY_QUESTIONS": (
+        10,
+        "Number of earlier questions in a conversation sent with each new one. "
+        "-1 for all.",
+    ),
+    "AI_REPORTING_MAX_TURNS": (
+        25,
+        "Maximum number of steps the assistant may take to answer a question, 1 to 40.",
+    ),
+    "AI_REPORTING_TOKEN_LIMIT_DAILY": (
+        -1,
+        "Maximum tokens per user per day. -1 for unlimited.",
+    ),
+    "AI_REPORTING_GLOBAL_DAILY_TOKEN_BUDGET": (
+        5000000,
+        "Maximum tokens per day (UTC) across all users. -1 for unlimited.",
+    ),
+    "AI_REPORTING_MAX_CONCURRENT_QUESTIONS": (
+        6,
+        "Maximum questions answered at once across all users, at least 1. Each "
+        "holds a background worker.",
+    ),
+    "AI_REPORTING_MAX_QUESTIONS_PER_USER": (
+        3,
+        "Maximum questions one user can have running at once, each in its own "
+        "conversation. At least 1.",
+    ),
+    "AI_REPORTING_MESSAGE_RETENTION_DAYS": (
+        90,
+        "Number of days to keep questions and answers, including their files. "
+        "-1 to keep them indefinitely.",
+    ),
+    "AI_REPORTING_FILE_RETENTION_DAYS": (
+        21,
+        "Number of days to keep generated files. -1 to keep them indefinitely.",
     ),
     # Anonymous AI assistant settings
     "ANONYMOUS_CHAT_USER_SLUG_SALT": (
@@ -2174,6 +2272,8 @@ CONSTANCE_CONFIG_FIELDSETS = {
     "Proposal settings": (
         "PROPOSAL_REVIEW_DURATION",
         "PROPOSAL_DASHBOARD_REVIEWS_DUE_WITHIN_DAYS",
+        "PROPOSAL_STALE_DRAFT_REMINDER_DAYS",
+        "PROPOSAL_STALE_DRAFT_DELETION_DAYS",
         "DEFAULT_PROPOSAL_REQUIRED_FIELDS",
         "DEFAULT_PROPOSAL_HIDDEN_FIELDS",
         "REVIEWER_PROFILES_ENABLED",
@@ -2214,6 +2314,7 @@ CONSTANCE_CONFIG_FIELDSETS = {
         "ENABLE_STRICT_CHECK_ACCEPTING_INVITATION",
         "INVITATION_DISABLE_MULTIPLE_ROLES",
         "ONLY_ONE_PROJECT_MANAGER",
+        "PROJECT_MANAGER_ROLES",
         "INVITATION_ALLOWED_FIELDS",
     ),
     "User profile settings": (
@@ -2314,6 +2415,25 @@ CONSTANCE_CONFIG_FIELDSETS = {
         "ANONYMOUS_CHAT_REVIEW_ENABLED",
         "ANONYMOUS_CHAT_REVIEW_DAILY_TOKEN_BUDGET",
         "ANONYMOUS_CHAT_ARTIFACT_RETENTION_DAYS",
+    ),
+    "AI reporting general": (
+        "AI_REPORTING_NAME",
+        "AI_REPORTING_ENABLED",
+        "AI_REPORTING_ENABLED_ROLES",
+        "AI_REPORTING_CUSTOM_INSTRUCTIONS",
+        "AI_REPORTING_LINK_DOMAINS",
+        "AI_REPORTING_HISTORY_QUESTIONS",
+        "AI_REPORTING_MAX_TURNS",
+    ),
+    "AI reporting limits": (
+        "AI_REPORTING_TOKEN_LIMIT_DAILY",
+        "AI_REPORTING_GLOBAL_DAILY_TOKEN_BUDGET",
+        "AI_REPORTING_MAX_CONCURRENT_QUESTIONS",
+        "AI_REPORTING_MAX_QUESTIONS_PER_USER",
+    ),
+    "AI reporting retention": (
+        "AI_REPORTING_MESSAGE_RETENTION_DAYS",
+        "AI_REPORTING_FILE_RETENTION_DAYS",
     ),
     "Software catalog general": (
         "SOFTWARE_CATALOG_UPDATE_EXISTING_PACKAGES",
@@ -2478,6 +2598,15 @@ PUBLIC_CONSTANCE_SETTINGS = (
     "AI_ASSISTANT_ENABLED",
     "AI_ASSISTANT_ENABLED_ROLES",
     "AI_ASSISTANT_NAME",
+    "AI_REPORTING_ENABLED",
+    "AI_REPORTING_ENABLED_ROLES",
+    # So the Files tab can show "deleted automatically after N days" without
+    # hardcoding it - see ai_reporting.tasks.cleanup_old_reporting_files.
+    "AI_REPORTING_FILE_RETENTION_DAYS",
+    # Same reason, for the History tab - see
+    # ai_reporting.tasks.cleanup_old_reporting_messages.
+    "AI_REPORTING_MESSAGE_RETENTION_DAYS",
+    "AI_REPORTING_LINK_DOMAINS",
     "MATRIX_ENABLED",
     "MATRIX_EXTERNAL_LOGIN_METHOD",
     "AFFILIATES_ENABLED",
@@ -2520,5 +2649,6 @@ PUBLIC_CONSTANCE_SETTINGS = (
     # Personal Access Tokens
     "PAT_ENABLED",
     "ONLY_ONE_PROJECT_MANAGER",
+    "PROJECT_MANAGER_ROLES",
     "INVITATION_DISABLE_MULTIPLE_ROLES",
 )

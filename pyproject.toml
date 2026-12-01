@@ -90,6 +90,7 @@ dependencies = [
   "regex>=2024.11.6",
   "opentelemetry-proto>=1.37,<2",
   "typst>=0.15",
+  "openpyxl>=3.1.5",
 ]
 
 [project.urls]
@@ -100,6 +101,7 @@ Documentation = "https://docs.waldur.com"
 waldur = "waldur_core.server.manage:main"
 
 [project.entry-points.waldur_extensions]
+waldur_ai_reporting = "waldur_mastermind.ai_reporting.extension:AIReportingExtension"
 waldur_analytics = "waldur_mastermind.analytics.extension:AnalyticsExtension"
 waldur_auth_saml2 = "waldur_auth_saml2.extension:SAML2Extension"
 waldur_auth_social = "waldur_auth_social.extension:AuthSocialExtension"
@@ -132,6 +134,7 @@ waldur_notifications = "waldur_mastermind.notifications.extension:NotificationsE
 waldur_policy = "waldur_mastermind.policy.extension:PolicyExtension"
 waldur_proposal = "waldur_mastermind.proposal.extension:ProposalExtension"
 waldur_proposal_archive = "waldur_mastermind.proposal_archive.extension:ProposalArchiveExtension"
+waldur_proposal_forms = "waldur_mastermind.proposal_forms.extension:ProposalFormsExtension"
 waldur_rancher = "waldur_rancher.extension:RancherExtension"
 waldur_support = "waldur_mastermind.support.extension:SupportExtension"
 waldur_vmware = "waldur_vmware.extension:VMwareExtension"

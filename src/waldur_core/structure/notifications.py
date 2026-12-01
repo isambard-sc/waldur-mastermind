@@ -1090,12 +1090,34 @@ class ReviewRejectedContext(BaseModel):
     rejection_date: Any = Field(
         description="The timestamp when the review was rejected."
     )
+    rejection_reason: str = Field(
+        default="", description="Why the reviewer declined, if they said."
+    )
     create_review_link: str = Field(
         description="A URL for the manager to assign a new review."
     )
     submitted_reviews: int = Field(description="Number of reviews already submitted.")
     pending_reviews: int = Field(description="Number of reviews still pending.")
     rejected_reviews: int = Field(description="Number of rejected/cancelled reviews.")
+
+
+class ClosingFormsOpenContext(BaseModel):
+    site_name: str = Field(description="Name of the site from settings.")
+    project_name: str = Field(description="Name of the project.")
+    project_url: str = Field(description="A URL to the project's page.")
+    end_date: Any = Field(description="The project's end date.")
+
+
+class ReviewReturnedContext(BaseModel):
+    site_name: str = Field(description="Name of the site from settings.")
+    proposal_name: str = Field(description="Name of the proposal reviewed.")
+    call_name: str = Field(description="Name of the call.")
+    reason: str = Field(description="What the call managers ask to be changed.")
+    review_end_date: Any = Field(
+        description="When the review is now due, or None if the round sets no "
+        "review duration."
+    )
+    review_url: str = Field(description="A URL to the review.")
 
 
 class ProposalCancelledContext(BaseModel):
@@ -1230,6 +1252,47 @@ class ProposalDraftCarriedOverContext(BaseModel):
     )
     deadline_date: Any = Field(description="Submission deadline of the new round.")
     proposal_url: str = Field(description="A URL to the proposal details page.")
+
+
+class ProposalReturnedContext(BaseModel):
+    site_name: str = Field(description="Name of the site from settings.")
+    proposal_name: str = Field(description="Name of the proposal.")
+    call_name: str = Field(description="Name of the call for proposals.")
+    reason: str = Field(description="Why the proposal was returned.")
+    resubmit_by: Any = Field(
+        description="Deadline to resubmit the proposal; may be extended later."
+    )
+    extended: bool = Field(
+        description="True when this message announces a new deadline for a "
+        "proposal already returned, rather than the return itself."
+    )
+    proposal_url: str = Field(description="A URL to the proposal details page.")
+
+
+class StaleProposalReminderContext(BaseModel):
+    site_name: str = Field(description="Name of the site from settings.")
+    proposal_name: str = Field(description="Name of the draft proposal.")
+    call_name: str = Field(description="Name of the call.")
+    proposal_url: str = Field(description="A URL to the proposal details page.")
+    last_modified: str = Field(description="When the draft was last changed.")
+    days_since_modification: int = Field(
+        description="Days since the draft was last changed."
+    )
+    days_until_deletion: int = Field(
+        description="Days until the draft is deleted if it does not change."
+    )
+    deletion_date: str = Field(description="When the draft will be deleted.")
+
+
+class StaleProposalDeletedContext(BaseModel):
+    site_name: str = Field(description="Name of the site from settings.")
+    proposal_name: str = Field(description="Name of the deleted draft.")
+    call_name: str = Field(description="Name of the call.")
+    last_modified: str = Field(description="When the draft was last changed.")
+    days_since_modification: int = Field(
+        description="Days the draft went without changes."
+    )
+    deletion_date: str = Field(description="When the draft was deleted.")
 
 
 class ReviewsCompleteContext(BaseModel):
@@ -1416,6 +1479,30 @@ class ProposalSection(NotificationSection):
         ),
         context_model=ProposalDraftCarriedOverContext,
     )
+    proposal_returned = Notification(
+        key="proposal_returned",
+        description=(
+            "Tells a proposal's team that the call managers have returned it to "
+            "draft to be fixed, why, and the deadline to resubmit it; and again "
+            "if that deadline is extended."
+        ),
+        context_model=ProposalReturnedContext,
+    )
+    stale_proposal_reminder = Notification(
+        key="stale_proposal_reminder",
+        description=(
+            "Warns a draft proposal's team that it has not changed for "
+            "PROPOSAL_STALE_DRAFT_REMINDER_DAYS and will be deleted after "
+            "PROPOSAL_STALE_DRAFT_DELETION_DAYS more unless it is edited or "
+            "submitted."
+        ),
+        context_model=StaleProposalReminderContext,
+    )
+    stale_proposal_deleted = Notification(
+        key="stale_proposal_deleted",
+        description="Tells a draft proposal's team that it was deleted for lack of changes.",
+        context_model=StaleProposalDeletedContext,
+    )
     proposal_submission_deadline_approaching = Notification(
         key="proposal_submission_deadline_approaching",
         description="Reminds proposal creators to submit draft proposals during the last 3 days before the round cutoff.",
@@ -1440,6 +1527,22 @@ class ProposalSection(NotificationSection):
         key="review_rejected",
         description="A notification to the call managers about a rejected review.",
         context_model=ReviewRejectedContext,
+    )
+    closing_forms_open = Notification(
+        key="closing_forms_open",
+        description=(
+            "Tells a project's PI that its end-of-project forms are open and "
+            "waiting to be filled in (Formbricks forms, fork-only)."
+        ),
+        context_model=ClosingFormsOpenContext,
+    )
+    review_returned = Notification(
+        key="review_returned",
+        description=(
+            "Tells a reviewer that the call managers have returned their "
+            "submitted review to them to change, and why."
+        ),
+        context_model=ReviewReturnedContext,
     )
     round_closing_for_managers = Notification(
         key="round_closing_for_managers",

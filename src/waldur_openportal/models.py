@@ -579,14 +579,63 @@ class RemoteAllocation(
             )
 
         remote_identifier = openportal.ProjectIdentifier(mapping.local_group)
+        old_identifier = self.get_remote_project_identifier()
 
-        if remote_identifier != self.get_remote_project_identifier():
-            logger.warning(
-                f"Changing remote project identifier from {self.get_remote_project_identifier()} to {remote_identifier} for {self}"
+        if remote_identifier != old_identifier:
+            self._change_remote_project_identifier(old_identifier, remote_identifier)
+
+    def _change_remote_project_identifier(
+        self,
+        old_identifier: openportal.ProjectIdentifier,
+        new_identifier: openportal.ProjectIdentifier,
+    ):
+        """
+        Follow the receiving portal to a corrected identifier for its project.
+
+        This used to call set_remote_project_identifier, which refuses any
+        change once one is set - so the change it logged never happened, and
+        every update for the award failed at this last step and left it
+        "Pending". That is what happened to every award to brics when brics
+        corrected the identifiers it had minted with the sender's portal name.
+
+        The identifier is also the key of the award record
+        (RemoteProject.identifier, looked up with destination). Moving only the
+        allocation would have the next sync miss the record and create a
+        duplicate award without its history, so both move together - and not
+        at all if another award record already holds the new identifier.
+        """
+        remote_project = getattr(self, "remote_project", None)
+
+        if remote_project is not None and remote_project.identifier is not None:
+            clash = (
+                RemoteProject.objects.filter(
+                    destination=remote_project.destination,
+                    identifier=str(new_identifier),
+                )
+                .exclude(pk=remote_project.pk)
+                .exists()
             )
+            if clash:
+                raise ValueError(
+                    f"Cannot change remote project identifier of {self} from "
+                    f"{old_identifier} to {new_identifier}: another award to "
+                    f"{remote_project.destination} already has it"
+                )
 
-            self.set_remote_project_identifier(remote_identifier)
-            self.save()
+        logger.warning(
+            f"Changing remote project identifier from {old_identifier} to {new_identifier} for {self}"
+        )
+
+        with transaction.atomic():
+            self.remote_project_identifier = str(new_identifier)
+            self.save(update_fields=["remote_project_identifier"])
+            if remote_project is not None and remote_project.identifier == str(
+                old_identifier
+            ):
+                RemoteProject.objects.filter(pk=remote_project.pk).update(
+                    identifier=str(new_identifier)
+                )
+                remote_project.identifier = str(new_identifier)
 
     @classmethod
     def get_backend_fields(cls):
@@ -2092,6 +2141,30 @@ class ManagedProject(ReviewMixin, models.Model):
         help_text=_("The local project identifier in this portal."),
     )
 
+    # The credits of an allocation increase waiting for a local admin. Set
+    # only while the award is pending because of that increase, so a pending
+    # award with this set is still live: every other change is applied.
+    pending_allocation = models.DecimalField(
+        max_digits=22,
+        decimal_places=7,
+        verbose_name=_("pending allocation"),
+        help_text=_("Credits of an allocation increase awaiting approval."),
+        blank=True,
+        null=True,
+    )
+
+    # The credits last approved by a local admin, or within the project
+    # class's approval limit. Small increases are measured against this, so
+    # a series of them cannot add up to an unreviewed large one.
+    approved_credits = models.DecimalField(
+        max_digits=22,
+        decimal_places=7,
+        verbose_name=_("approved credits"),
+        help_text=_("Credits last approved, by a local admin or by policy."),
+        blank=True,
+        null=True,
+    )
+
     def get_destination(self) -> openportal.Destination:
         """
         Get the destination for this project.
@@ -2342,12 +2415,45 @@ class ManagedProject(ReviewMixin, models.Model):
                 f"Project for managed project {self} is being changed from {self.project} to {project}."
             )
 
+        # Before self.project changes: it decides whether the old identifier
+        # still names this project.
+        self.local_identifier = self._local_identifier_for(project)
         self.project = project
-        self.save(update_fields=["project"])
+        self.save(update_fields=["project", "local_identifier"])
         existing_details = self.get_details()
         existing_details.project_link = self._get_project_link()
         self.set_details(existing_details)
         self._sync_attachment()
+
+    def _local_identifier_for(self, project: structure_models.Project) -> str | None:
+        """
+        The local_identifier this award should have while attached to project:
+        that project's own identifier, "{ProjectInfo shortname}.{this portal}".
+
+        It used to be minted once, for the project an award was first accepted
+        onto, and never touched again. An award accepted onto a new project
+        and then moved to the right one kept naming the first - often since
+        deleted - so anything keyed on it looked at the wrong project.
+
+        When it cannot be worked out here - the project has no shortname yet,
+        or the OpenPortal config is not loaded - this returns the current value
+        if the project is unchanged, and None if it has changed: an identifier
+        naming a project the award has left is worse than none, and the board
+        mints a missing one from the project when it next needs it
+        (OpenPortalBoard._get_local_identifier).
+        """
+        info = ProjectInfo.objects.filter(project=project).first()
+        if info is not None and info.has_shortname():
+            try:
+                return str(utils.get_local_project_identifier(project))
+            except (ValueError, RuntimeError) as e:
+                logger.warning(
+                    f"Cannot work out the local identifier of {project} for "
+                    f"managed project {self}: {e}"
+                )
+        if self.local_identifier and self.project_id == project.id:
+            return self.local_identifier
+        return None
 
     def _sync_attachment(self):
         """
@@ -2471,6 +2577,9 @@ class ManagedProject(ReviewMixin, models.Model):
                     note=note,
                 )
 
+    # The award's links, owned by the awarding portal. See merge_details.
+    LINK_FIELDS = ("award", "call", "renewal")
+
     def merge_details(
         self, new_details: openportal.AwardDetails
     ) -> openportal.AwardDetails:
@@ -2482,7 +2591,13 @@ class ManagedProject(ReviewMixin, models.Model):
         - membership_control, allowed_domains: the remote portal sets membership
           policy and it must not be softened by a merge with older stored values.
         - award, call, renewal: link fields set by the local portal are the
-          source of truth and must replace whatever was previously stored.
+          source of truth and replace whatever was previously stored - but only
+          when the update carries one. Not every message from the awarding
+          portal includes its links, and treating a missing link as "remove
+          it" wiped them: production's audit log shows awards losing their
+          award link on one update and regaining it on the next, leaving the
+          "Go to award" button to whichever kind of update came last. So a
+          link can be changed from the awarding portal, but not removed.
         - members: a None value explicitly means "do not manage membership" and
           must not be overridden by stored members from a previous sync.
 
@@ -2496,9 +2611,13 @@ class ManagedProject(ReviewMixin, models.Model):
         # override the merged result.
         merged.membership_control = new_details.membership_control
         merged.allowed_domains = new_details.allowed_domains
-        merged.award = new_details.award
-        merged.call = new_details.call
-        merged.renewal = new_details.renewal
+        for link in self.LINK_FIELDS:
+            incoming = getattr(new_details, link)
+            setattr(
+                merged,
+                link,
+                incoming if incoming is not None else getattr(existing, link),
+            )
         merged.earliest_approve = new_details.earliest_approve
 
         if new_details.members is None:
@@ -2870,8 +2989,30 @@ class ManagedProjectAuditEntry(models.Model):
         For events that carry new_details, the entry is skipped if new_details
         is identical to the most recent entry for this project, preventing
         duplicate records when the remote portal repeatedly sends the same
-        unchanged request.
+        unchanged request. Likewise a note-only entry (no details) is skipped
+        if the most recent entry for this project is the same event with the
+        same note by the same user, e.g. "not applied: project is in its
+        grace period" on every resend.
         """
+        if note and new_details is None and previous_details is None:
+            last = (
+                cls.objects.filter(
+                    identifier=managed_project.identifier,
+                    destination=managed_project.destination,
+                )
+                .order_by("-timestamp", "-id")
+                .first()
+            )
+            if (
+                last is not None
+                and last.event_type == event_type
+                and last.note == note
+                and last.new_details is None
+                and last.previous_details is None
+                and last.performed_by_id == getattr(performed_by, "pk", None)
+            ):
+                return None
+
         if new_details is not None and event_type in (
             ManagedProjectAuditEventType.CREATED,
             ManagedProjectAuditEventType.DETAILS_UPDATED,

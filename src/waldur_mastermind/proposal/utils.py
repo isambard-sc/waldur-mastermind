@@ -23,15 +23,16 @@ from waldur_core.permissions.enums import RoleEnum
 from waldur_core.permissions.utils import get_users
 from waldur_core.structure import models as structure_models
 from waldur_core.structure.permissions import _get_customer
+from waldur_mastermind.common.serializers import strip_hidden_options
 from waldur_mastermind.marketplace import models as marketplace_models
 from waldur_mastermind.marketplace import permissions as marketplace_permissions
 from waldur_mastermind.marketplace import utils as marketplace_utils
 from waldur_mastermind.marketplace.enums import OrderStates
-from waldur_mastermind.proposal import award_ids
-from waldur_mastermind.proposal import event_publishing
+from waldur_mastermind.proposal import award_ids, event_publishing
 from waldur_mastermind.proposal import models as proposal_models
 from waldur_mastermind.proposal.enums import (
     AllocationTimes,
+    AssignmentBatchStatuses,
     AssignmentItemStatuses,
     BulkRoundCadence,
     CallStates,
@@ -521,6 +522,24 @@ def _purchase_order_source(
     return requested
 
 
+def _resource_options_from(
+    offering: marketplace_models.Offering, attributes: dict | None
+) -> dict:
+    """The resource's options, as an order for the same attributes sets them.
+
+    The values of the offering's resource options are read from the awarded
+    attributes -- the Formbricks GPUh amount is one -- so that the provider
+    reads the awarded amount from ``Resource.options`` exactly as it does for
+    a resource ordered through the marketplace (see OrderCreateSerializer).
+    """
+    resource_options = (offering.resource_options or {}).get("options") or {}
+    attributes = attributes or {}
+    return strip_hidden_options(
+        resource_options,
+        {key: attributes[key] for key in resource_options if key in attributes},
+    )
+
+
 def allocate_proposal(proposal: proposal_models.Proposal, approved_by=None):
     # Idempotency guard: a proposal is provisioned exactly once. Without this a
     # second allocation (e.g. re-driving the workflow, or a stale caller) would
@@ -579,6 +598,12 @@ def allocate_proposal(proposal: proposal_models.Proposal, approved_by=None):
     # its project should get the ordinary one rather than a copy of that.
     if award_ids.is_enabled() and award_ids.is_award_id(proposal.slug):
         project_fields["slug"] = proposal.slug
+
+    if proposal_round.call.copy_summary_to_project and proposal.project_summary:
+        description_field = structure_models.Project._meta.get_field("description")
+        project_fields["description"] = proposal.project_summary[
+            : description_field.max_length
+        ]
 
     project = structure_models.Project.objects.create(**project_fields)
     project = cast(structure_models.Project, project)
@@ -661,6 +686,7 @@ def allocate_proposal(proposal: proposal_models.Proposal, approved_by=None):
             # afterwards would price and bill a six-month grant as one month.
             # The marketplace order path sets it in the same order and says so.
             resource.end_date = _requested_end_date(awarded, project, today)
+            resource.options = _resource_options_from(offering, awarded.attributes)
             resource.init_cost()
             resource.save()
 
@@ -774,6 +800,9 @@ def carry_over_drafts(
         drafts = list(
             call_round.proposal_set.select_for_update(of=("self",))
             .filter(state=ProposalStates.DRAFT)
+            # Returned to the applicant: theirs to resubmit by the deadline
+            # the call manager set, whatever the round does.
+            .exclude(pk__in=proposal_models.open_return_proposal_ids())
             .select_related("round__call__manager__customer")
             # One lock order for every multi-row lock on proposals.
             .order_by("pk")
@@ -816,6 +845,10 @@ def process_closed_round(
     their applicants, see ``carry_over_drafts``.
     """
     moved = carry_over_drafts(call_round, announce=announce)
+    if not call_round.call.cancel_drafts_at_cutoff:
+        # The call keeps its drafts: the stale-draft clean-up deals with them,
+        # with warning, rather than the cut-off without any.
+        return moved
 
     # Lock the drafts while reading them, so the proposals announced are exactly
     # the rows updated: a concurrent submit holds the same row lock, and if it
@@ -825,6 +858,7 @@ def process_closed_round(
         drafts = list(
             call_round.proposal_set.select_for_update(of=("self",))
             .filter(state=ProposalStates.DRAFT)
+            .exclude(pk__in=proposal_models.open_return_proposal_ids())
             .select_related("round__call__manager__customer")
             .order_by("pk")
         )
@@ -1212,3 +1246,235 @@ def disclosed_proposal_fields(
         "proposal_slug": proposal.slug,
         "proposal_summary": (proposal.project_summary or "") if show_summary else "",
     }
+
+
+# --- returning a proposal to its applicant ------------------------------------
+
+
+RETURNABLE_STATES = (ProposalStates.SUBMITTED, ProposalStates.IN_REVIEW)
+
+
+def _workflow_snapshot(proposal) -> list:
+    return [
+        {
+            "step": instance.step,
+            "status": instance.status,
+            "outcome": instance.outcome,
+            "outcome_reason": instance.outcome_reason,
+            "started_at": instance.started_at.isoformat()
+            if instance.started_at
+            else None,
+            "completed_at": instance.completed_at.isoformat()
+            if instance.completed_at
+            else None,
+            "completed_by": instance.completed_by.uuid.hex
+            if instance.completed_by
+            else None,
+            "internal_notes": instance.internal_notes,
+        }
+        for instance in proposal.workflow_step_instances.select_related("completed_by")
+    ]
+
+
+def withdraw_pending_reviews(proposal, why):
+    """Delete a proposal's unfinished reviews and its unanswered review
+    requests, so they leave the reviewers' lists. Submitted reviews are
+    kept. Each deletion is logged; the reviewers are not emailed (the call's
+    managers tell them what they need to know).
+
+    why completes "Review for <proposal> has been withdrawn: ...".
+    """
+    pending_reviews = list(
+        proposal.review_set.filter(state=proposal_models.Review.States.IN_REVIEW)
+    )
+    items = proposal_models.AssignmentItem.objects.filter(proposal=proposal).filter(
+        Q(status=AssignmentItemStatuses.PENDING) | Q(review__in=pending_reviews)
+    )
+    batch_ids = set(items.values_list("batch_id", flat=True))
+    for review in pending_reviews:
+        event_logger.emit(
+            "Review for {proposal_name} has been withdrawn: " + why,
+            event_type=EventType.REVIEW_CANCELED,
+            event_context={"review": review, "proposal_name": proposal.name},
+            scopes=[_get_customer(review)],
+        )
+    items.delete()
+    proposal_models.Review.objects.filter(
+        pk__in=[review.pk for review in pending_reviews]
+    ).delete()
+
+    # A batch left with nothing to answer is answered, or gone if empty.
+    for batch in proposal_models.AssignmentBatch.objects.filter(pk__in=batch_ids):
+        remaining = batch.items.all()
+        if not remaining.exists():
+            batch.delete()
+        elif not remaining.filter(status=AssignmentItemStatuses.PENDING).exists():
+            batch.status = AssignmentBatchStatuses.RESPONDED
+            batch.responded_at = timezone.now()
+            batch.save(update_fields=["status", "responded_at"])
+    return len(pending_reviews)
+
+
+def return_to_applicant(proposal, user, reason, resubmit_by):
+    """Hand a submitted proposal back to its applicant to fix and resubmit.
+
+    Back to draft, with the reason and deadline recorded; open reviews are
+    cancelled (kept, as rejected, so who reviewed what is not lost); the
+    workflow is cleared, its state kept on the return, so resubmission starts
+    it again. Returns the ProposalReturn. Raises ValidationError when the
+    proposal cannot be returned.
+    """
+    with transaction.atomic():
+        proposal = proposal_models.Proposal.objects.select_for_update().get(
+            pk=proposal.pk
+        )
+        if proposal.state not in RETURNABLE_STATES:
+            raise serializers.ValidationError(
+                "Only a submitted or in-review proposal can be returned to its "
+                "applicant."
+            )
+        if proposal.decision_held:
+            raise serializers.ValidationError(
+                "This proposal has a decision held for publication; reopen the "
+                "decision before returning it."
+            )
+        if resubmit_by <= timezone.now():
+            raise serializers.ValidationError(
+                {"resubmit_by": "The deadline must be in the future."}
+            )
+
+        previous_state = proposal.state
+        returned = proposal_models.ProposalReturn.objects.create(
+            proposal=proposal,
+            returned_by=user,
+            reason=reason,
+            resubmit_by=resubmit_by,
+            previous_state=previous_state,
+            workflow_history=_workflow_snapshot(proposal),
+        )
+
+        open_reviews = list(
+            proposal.review_set.filter(state=proposal_models.Review.States.IN_REVIEW)
+        )
+        if proposal.round.call.withdraw_pending_reviews:
+            withdraw_pending_reviews(
+                proposal, "the proposal was returned to its applicant."
+            )
+            open_reviews = []
+        for review in open_reviews:
+            review.state = proposal_models.Review.States.REJECTED
+            review.save(update_fields=["state"])
+            event_logger.emit(
+                "Review for {proposal_name} has been canceled: the proposal was "
+                "returned to its applicant.",
+                event_type=EventType.REVIEW_CANCELED,
+                event_context={"review": review, "proposal_name": proposal.name},
+                scopes=[_get_customer(review)],
+            )
+
+        proposal.workflow_step_instances.all().delete()
+        proposal.workflow_step = None
+        proposal.submitted_at = None
+        proposal.state = ProposalStates.DRAFT
+        proposal.save(update_fields=["workflow_step", "submitted_at", "state"])
+
+        event_logger.emit(
+            "Proposal {proposal_name} has been returned to its applicant by "
+            "{returned_by}, to resubmit by {resubmit_by}.",
+            event_type=EventType.PROPOSAL_RETURNED,
+            event_context={
+                "proposal": proposal,
+                "proposal_name": proposal.name,
+                "returned_by": user.full_name if user else "",
+                "resubmit_by": resubmit_by.isoformat(),
+            },
+            scopes=[_get_customer(proposal)],
+        )
+    # The state change is published by the proposal's post_save handler.
+    return returned
+
+
+def extend_return(proposal, user, resubmit_by):
+    """Move a returned proposal's resubmission deadline."""
+    returned = proposal_models.get_open_return(proposal)
+    if returned is None:
+        raise serializers.ValidationError(
+            "The proposal is not waiting to be resubmitted."
+        )
+    if resubmit_by <= timezone.now():
+        raise serializers.ValidationError(
+            {"resubmit_by": "The deadline must be in the future."}
+        )
+    returned.resubmit_by = resubmit_by
+    returned.save(update_fields=["resubmit_by", "modified"])
+    event_logger.emit(
+        "The deadline to resubmit proposal {proposal_name} has been moved to "
+        "{resubmit_by} by {extended_by}.",
+        event_type=EventType.PROPOSAL_RETURN_EXTENDED,
+        event_context={
+            "proposal": proposal,
+            "proposal_name": proposal.name,
+            "extended_by": user.full_name if user else "",
+            "resubmit_by": resubmit_by.isoformat(),
+        },
+        scopes=[_get_customer(proposal)],
+    )
+    return returned
+
+
+def return_review_to_reviewer(review, user, reason):
+    """Hand a submitted review back to its reviewer to change, while its
+    proposal is still undecided. It is in review again, due afresh from now
+    (Review.review_end_date), and the reviewer is told why."""
+    with transaction.atomic():
+        review = (
+            proposal_models.Review.objects.select_for_update(of=("self",))
+            .select_related("proposal")
+            .get(pk=review.pk)
+        )
+        proposal = review.proposal
+        if review.state != proposal_models.Review.States.SUBMITTED:
+            raise serializers.ValidationError(
+                "Only a submitted review can be returned to its reviewer."
+            )
+        if proposal.state not in (ProposalStates.SUBMITTED, ProposalStates.IN_REVIEW):
+            raise serializers.ValidationError(
+                "The proposal has been decided; its reviews can no longer change."
+            )
+        if proposal.decision_held:
+            raise serializers.ValidationError(
+                "This proposal has a decision held for publication; reopen the "
+                "decision before returning its reviews."
+            )
+        review.state = proposal_models.Review.States.IN_REVIEW
+        review.returned_at = timezone.now()
+        review.returned_by = user
+        review.return_reason = reason
+        review.save(
+            update_fields=[
+                "state",
+                "returned_at",
+                "returned_by",
+                "return_reason",
+                "modified",
+            ]
+        )
+        event_logger.emit(
+            "Review for {proposal_name} has been returned to its reviewer by "
+            "{returned_by}.",
+            event_type=EventType.REVIEW_RETURNED,
+            event_context={
+                "review": review,
+                "proposal_name": proposal.name,
+                "returned_by": user.full_name if user else "",
+            },
+            scopes=[_get_customer(review)],
+        )
+    return review
+
+
+def close_open_return(proposal):
+    """The proposal was resubmitted: its return is done."""
+    proposal_models.ProposalReturn.objects.filter(
+        proposal=proposal, resubmitted_at__isnull=True
+    ).update(resubmitted_at=timezone.now())
