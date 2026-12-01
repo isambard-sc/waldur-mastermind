@@ -14,20 +14,25 @@ mail, universities, government, ...) using domain_overrides.csv, suffix rules
 and the eduGAIN federation metadata, then adds per-user node-hour usage per
 company, organisation, project and month. Writes two .xlsx workbooks with the
 same layout: company domains, and non-company domains grouped by institution.
-Emails are only included with --include-emails.
+A third workbook, in the non-company layout, covers the Isambard 3 offering
+with every domain kept (nothing is filtered out as a company). Emails are only
+included with --include-emails.
 
 Usage:
     python company_domain_report.py [--token TOKEN] [--base-url URL] [--output FILE]
                                      [--include-emails] [--overrides FILE] [--previous FILE]
                                      [--no-previous] [--no-edugain] [--refresh-edugain]
                                      [--no-usage] [--offering-name NAME ...] [--offering-uuid UUID ...]
+                                     [--isambard3-offering-name NAME] [--isambard3-offering-uuid UUID]
+                                     [--isambard3-component-type TYPE] [--no-isambard3]
 
 The Waldur API token (staff) can also be provided via the WALDUR_TOKEN
 environment variable, or entered interactively when prompted.
 
-Example (monthly run; writes company_domains_<today>.xlsx and
-non_company_domains_<today>.xlsx, and compares them with the most recent
-earlier dated report in the same folder):
+Example (monthly run; writes company_domains_<today>.xlsx,
+non_company_domains_<today>.xlsx and isambard3_domains_<today>.xlsx, and
+compares the first two with the most recent earlier dated report in the same
+folder):
     WALDUR_TOKEN=abc123 uv run company_domain_report.py
 
 How domains are classified, what each sheet and column means, where the data
@@ -43,6 +48,7 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -154,6 +160,14 @@ SOVEREIGN_AI_ORGANISATION = "Sovereign AI"  # organisation (Waldur customer) nam
 # too many for the projects sheet. Sheet names are limited to 31 characters.
 BRISTOL_ORGANISATION = "University of Bristol (Isambard-AI)"
 BRISTOL_SHEET = "UoB (Isambard-AI) projects"
+# Isambard 3 gets a third workbook with the non-company workbook's layout, but
+# with every domain in it: no domain is left out as a company, so it does not
+# depend on domain_overrides.csv being complete (the overrides only label and
+# group the rows).
+ISAMBARD3_OFFERING_NAME = "Isambard 3"
+ISAMBARD3_ORGANISATION = "University of Bristol (Isambard 3)"
+ISAMBARD3_SHEET = "UoB (Isambard 3) projects"
+ISAMBARD3_PREFIX = "isambard3_domains_"  # isambard3_domains_YYYY-MM-DD.xlsx
 # Organisations/projects listed in a sheet cell, most-used first; the rest is
 # summarised as "(+N more)" (project_count has the full number, and the projects
 # sheets list every project).
@@ -249,6 +263,13 @@ def non_company_path(company_path: Path) -> Path:
     if company_path.name.startswith(REPORT_PREFIX):
         return company_path.with_name(NON_COMPANY_PREFIX + company_path.name.removeprefix(REPORT_PREFIX))
     return company_path.with_stem(company_path.stem + "_non_company")
+
+
+def isambard3_path(company_path: Path) -> Path:
+    """The Isambard 3 workbook written alongside a company report."""
+    if company_path.name.startswith(REPORT_PREFIX):
+        return company_path.with_name(ISAMBARD3_PREFIX + company_path.name.removeprefix(REPORT_PREFIX))
+    return company_path.with_stem(company_path.stem + "_isambard3")
 
 
 def find_previous_report(output: Path) -> Path | None:
@@ -448,7 +469,7 @@ def uuid_from_url(url: str | None) -> str | None:
     return url.rstrip("/").rsplit("/", 1)[-1]
 
 
-def resolve_offering_uuid(session, base_url: str, name: str) -> str:
+def resolve_offering_uuid(session, base_url: str, name: str, uuid_option: str = "--offering-uuid") -> str:
     resp = session.get(
         f"{base_url}/api/marketplace-provider-offerings/",
         # Only uuid/name: the full offering serializer is heavy (plans,
@@ -464,13 +485,16 @@ def resolve_offering_uuid(session, base_url: str, name: str) -> str:
         found = ", ".join(f"{o['name']} ({o['uuid']})" for o in offerings) or "none"
         sys.exit(
             f"Error: expected exactly one offering named {name!r}, found: {found}. "
-            f"Pass --offering-uuid instead."
+            f"Pass {uuid_option} instead."
         )
     return offerings[0]["uuid"]
 
 
-def fetch_offering_usage(session, base_url: str, offering_uuid: str, email_by_user_uuid: dict[str, str]):
-    """Fetch an offering's users and their non-zero per-user node usage.
+def fetch_offering_usage(
+    session, base_url: str, offering_uuid: str, email_by_user_uuid: dict[str, str],
+    component_type: str = USAGE_COMPONENT_TYPE,
+):
+    """Fetch an offering's users and their non-zero per-user usage of one component type.
 
     Returns (emails of all offering users, usage rows, unit). Each usage row
     gets an "email" key: the Waldur email of its user, resolved through the
@@ -495,7 +519,7 @@ def fetch_offering_usage(session, base_url: str, offering_uuid: str, email_by_us
         eprint("Warning: no offering user could be matched to a Waldur user's email.")
 
     usage_url = f"{base_url}/api/marketplace-component-user-usages/"
-    usage_filter = {"offering_uuid": offering_uuid, "type": USAGE_COMPONENT_TYPE}
+    usage_filter = {"offering_uuid": offering_uuid, "type": component_type}
     # The unit is a property of the component, so one row is enough to read it;
     # the same response's X-Result-Count is used below to check completeness.
     resp = session.get(
@@ -506,7 +530,7 @@ def fetch_offering_usage(session, base_url: str, offering_uuid: str, email_by_us
     unit = (sample[0].get("measured_unit") if sample else None) or "hours"
     expected = int(resp.headers.get("X-Result-Count", -1))
 
-    eprint(f"Fetching per-user '{USAGE_COMPONENT_TYPE}' usage (this can take a minute) ...")
+    eprint(f"Fetching per-user '{component_type}' usage (this can take a minute) ...")
     # The default order (by component usage date) has many ties and the
     # current month's dates change as usage is reported, so rows could shift
     # between pages mid-run. Billing period + username doesn't change and puts
@@ -610,6 +634,221 @@ def months_with_usage(hours_by_month: dict) -> list[str]:
     return sorted(m for m, h in hours_by_month.items() if h > 0)
 
 
+@dataclass
+class OfferingSet:
+    """What a workbook's usage comes from: one or more offerings' accounts, usage, projects and members."""
+
+    labels: list[str]  # offering labels, in the order given; used for the offering columns
+    component_type: str  # usage component added up (node -> node hours)
+    unit: str
+    access_emails: set[str]  # emails with an account (offering user) on one of the offerings
+    usage_rows: list[dict]  # non-zero per-user usage rows, each with "email" and "offering" keys
+    projects: dict[str, dict]  # project_uuid -> {project, organisation, first_created, offerings}
+    memberships: list[dict]  # counted current and past memberships of those projects
+    counted_emails: set[str]  # the users counted in the workbook (see "Who is counted")
+
+    @property
+    def hours_col(self) -> str:
+        return f"{self.component_type}_{self.unit}"
+
+
+def collect_offerings(
+    session, base_url: str, offerings: list[tuple[str, str]], email_by_user_uuid: dict[str, str],
+    members: list[dict], component_type: str = USAGE_COMPONENT_TYPE,
+) -> OfferingSet:
+    """Fetch the accounts, usage and projects of offerings [(uuid, label)], and pick out their members.
+
+    members: every project membership (fetch_project_members). Only users with an
+    account on one of the offerings, usage on it, or a (current or qualifying
+    past) membership of a project with a resource on it are counted.
+    """
+    labels = []
+    access_emails = set()
+    usage_rows = []
+    unit = None
+    projects = {}
+    for offering_uuid, label in offerings:
+        labels.append(label)
+        eprint(f"\nOffering: {label} ({offering_uuid})")
+        emails, rows, offering_unit = fetch_offering_usage(
+            session, base_url, offering_uuid, email_by_user_uuid, component_type
+        )
+        if unit and offering_unit != unit:
+            eprint(f"Warning: {label} measures {component_type} in {offering_unit}, not {unit}; adding them anyway.")
+        unit = unit or offering_unit
+        access_emails |= emails
+        for r in rows:
+            r["offering"] = label
+        usage_rows += rows
+        for project_uuid, p in fetch_offering_projects(session, base_url, offering_uuid).items():
+            known = projects.setdefault(project_uuid, {**p, "offerings": set()})
+            known["offerings"].add(label)
+            if p["first_created"] and (known["first_created"] is None or p["first_created"] < known["first_created"]):
+                known["first_created"] = p["first_created"]
+    memberships = []
+    for m in members:
+        project = projects.get(m["project_uuid"])
+        if project is None:
+            continue
+        # A revoked role only counts if it outlived the project's first
+        # resource on the offerings, i.e. the user was a member while the
+        # project had access to one.
+        if (
+            not m["is_active"]
+            and m["ended"] is not None
+            and project["first_created"] is not None
+            and m["ended"] < project["first_created"]
+        ):
+            continue
+        memberships.append(m)
+    counted_emails = (
+        access_emails
+        | {r["email"] for r in usage_rows if r["email"]}
+        | {email for m in memberships if (email := email_by_user_uuid.get(m["user_uuid"]))}
+    )
+    return OfferingSet(
+        labels, component_type, unit or "hours", access_emails, usage_rows, projects, memberships, counted_emails
+    )
+
+
+def users_by_domain(all_users: list[dict], counted_emails: set[str] | None):
+    """(domain -> emails, users without a usable email, users not counted).
+
+    Every user with an email is kept if counted_emails is None.
+    """
+    domain_users = defaultdict(list)
+    no_email = 0
+    not_counted = 0
+    for u in all_users:
+        email = u.get("email") or ""
+        domain = domain_of(email)
+        if domain is None:
+            no_email += 1
+            continue
+        if counted_emails is not None and email not in counted_emails:
+            not_counted += 1
+            continue
+        domain_users[domain].append(email)
+    return domain_users, no_email, not_counted
+
+
+def unmatched_rows(s: OfferingSet) -> list[dict]:
+    """Usage rows whose user could not be resolved to an email."""
+    return [r for r in s.usage_rows if not domain_of(r["email"] or "")]
+
+
+def per_offering(leaf):
+    """key -> offering -> month -> leaf()"""
+    return defaultdict(lambda: defaultdict(lambda: defaultdict(leaf)))
+
+
+def new_project():
+    """A project as listed against one key (company or institution).
+
+    Project/organisation names, month -> hours (all offerings), offering ->
+    month -> hours, offering -> emails with usage, emails of current and former
+    members, and the offerings the project has a resource on or usage for.
+    """
+    return {
+        "uuid": None, "organisation": "", "project": "", "hours": defaultdict(Decimal),
+        "offering_hours": defaultdict(lambda: defaultdict(Decimal)), "offering_users": defaultdict(set),
+        "users": set(), "members": set(), "former_members": set(), "offerings": set(),
+    }
+
+
+def project_order(p):
+    """Projects (and their organisations) by the hours recorded against them, then by name."""
+    return (-sum(p["hours"].values(), Decimal(0)), p["organisation"], p["project"])
+
+
+@dataclass
+class Usage:
+    """An OfferingSet's accounts, usage and memberships, grouped by key (company or institution)."""
+
+    access: dict  # key -> emails with an account on an offering
+    hours: dict  # key -> offering -> month -> hours
+    month_users: dict  # key -> offering -> month -> emails with usage
+    projects: dict  # (key, project_uuid) -> new_project()
+
+    def __post_init__(self):
+        self.total_hours = {
+            k: sum((h for months in o.values() for h in months.values()), Decimal(0)) for k, o in self.hours.items()
+        }
+        self.projects_by_key = defaultdict(list)  # key -> its projects, most-used first
+        for (key, _), p in sorted(self.projects.items(), key=lambda kv: project_order(kv[1])):
+            self.projects_by_key[key].append(p)
+
+    def keys(self) -> set[str]:
+        return {*self.access, *self.hours, *(k for k, _ in self.projects)}
+
+
+def aggregate_usage(s: OfferingSet, key_of, email_by_user_uuid: dict[str, str]) -> Usage:
+    """Group s's accounts, usage and memberships by key_of(email); emails it maps to None are left out."""
+    access = defaultdict(set)
+    hours = per_offering(Decimal)
+    month_users = per_offering(set)
+    projects = defaultdict(new_project)
+
+    def project_entry(key, project_uuid):
+        p = projects[(key, project_uuid)]
+        p["uuid"] = project_uuid
+        known = s.projects.get(project_uuid)
+        if known:
+            p["project"] = p["project"] or known["project"]
+            p["organisation"] = p["organisation"] or known["organisation"]
+            p["offerings"] |= known["offerings"]
+        return p
+
+    for email in s.access_emails:
+        if key := key_of(email):
+            access[key].add(email)
+    for r in s.usage_rows:
+        if not (key := key_of(r["email"])):
+            continue
+        month = (r.get("billing_period") or "")[:7]  # YYYY-MM
+        hours[key][r["offering"]][month] += r["usage"]
+        month_users[key][r["offering"]][month].add(r["email"])
+        p = project_entry(key, r.get("project_uuid"))
+        p["organisation"] = r.get("customer_name") or p["organisation"]
+        p["project"] = r.get("project_name") or p["project"]
+        p["offerings"].add(r["offering"])
+        p["hours"][month] += r["usage"]
+        p["offering_hours"][r["offering"]][month] += r["usage"]
+        p["users"].add(r["email"])
+        p["offering_users"][r["offering"]].add(r["email"])
+    for m in s.memberships:
+        email = email_by_user_uuid.get(m["user_uuid"])
+        if key := key_of(email):
+            p = project_entry(key, m["project_uuid"])
+            p["members" if m["is_active"] else "former_members"].add(email)
+    return Usage(access, hours, month_users, projects)
+
+
+def group_institutions(rows) -> dict[str, dict]:
+    """Group (domain, emails, classification) rows by institution (see institution_of).
+
+    An institution's category is that of its domains (by user count, should
+    they ever differ).
+    """
+    institutions = defaultdict(lambda: {"emails": [], "merged": [], "notes": [], "matched_by": [], "domains": []})
+    for domain, emails, c in sorted(rows, key=lambda r: r[0]):
+        key = institution_of(domain, c)
+        inst = institutions[key]
+        inst["emails"].extend(emails)
+        inst["domains"].append((domain, c, len(emails)))
+        if domain != key:
+            inst["merged"].append(domain)
+        for field, value in (("notes", c.get("note")), ("matched_by", c["matched_by"])):
+            if value and value not in inst[field]:
+                inst[field].append(value)
+    for inst in institutions.values():
+        users_by_category = defaultdict(int)
+        for _, c, n in inst["domains"]:
+            users_by_category[c["category"]] += n
+        inst["category"] = min(users_by_category, key=lambda cat: (-users_by_category[cat], cat))
+    return institutions
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Estimate the number of distinct companies that have used the system, "
@@ -676,11 +915,31 @@ def main():
         help="Offering UUID (skips the name lookup); repeat for several. "
         "Given --offering-name or --offering-uuid, only those offerings are used.",
     )
+    parser.add_argument(
+        "--isambard3-offering-name",
+        default=ISAMBARD3_OFFERING_NAME,
+        help=f"Exact name of the offering for the Isambard 3 workbook (default: {ISAMBARD3_OFFERING_NAME!r})",
+    )
+    parser.add_argument(
+        "--isambard3-offering-uuid",
+        help="UUID of the offering for the Isambard 3 workbook (skips the name lookup)",
+    )
+    parser.add_argument(
+        "--isambard3-component-type",
+        default=USAGE_COMPONENT_TYPE,
+        help=f"Usage component type added up for Isambard 3 (default: {USAGE_COMPONENT_TYPE!r})",
+    )
+    parser.add_argument(
+        "--no-isambard3",
+        action="store_true",
+        help=f"Don't write the Isambard 3 workbook ({ISAMBARD3_PREFIX}YYYY-MM-DD.xlsx); also skipped with --no-usage",
+    )
     args = parser.parse_args()
 
     overrides = load_overrides(args.overrides)
     args.output = Path(args.output or f"{REPORT_PREFIX}{date.today().isoformat()}.xlsx")
     non_company_output = non_company_path(args.output)
+    isambard3_output = isambard3_path(args.output)
     if args.no_previous:
         args.previous = None
     elif args.previous is None:
@@ -699,6 +958,23 @@ def main():
     session = make_session(token)
     base_url = args.base_url.rstrip("/")
 
+    usage_enabled = not args.no_usage
+    isambard3_enabled = usage_enabled and not args.no_isambard3
+    current_month = date.today().strftime("%Y-%m")
+    # Offering names are looked up first, so a wrong name fails before the slow fetches.
+    if usage_enabled:
+        offerings = [(uuid, uuid) for uuid in args.offering_uuid or []]
+        names = args.offering_name or ([] if args.offering_uuid else DEFAULT_OFFERING_NAMES)
+        offerings += [(resolve_offering_uuid(session, base_url, name), name) for name in names]
+    if isambard3_enabled:
+        if args.isambard3_offering_uuid:
+            isambard3_offering = (args.isambard3_offering_uuid, args.isambard3_offering_uuid)
+        else:
+            isambard3_offering = (
+                resolve_offering_uuid(session, base_url, args.isambard3_offering_name, "--isambard3-offering-uuid"),
+                args.isambard3_offering_name,
+            )
+
     # --- Step 1: pull every user the system knows about ---
     # /api/users/ is backed by User.all_objects for staff/support callers (see
     # UserViewSet.get_queryset in waldur_core/structure/views.py), so it is
@@ -714,79 +990,28 @@ def main():
     # Only users with an account on one of the offerings, usage on it, or a
     # (current or qualifying past) membership of a project with a resource on
     # it are counted anywhere in the report. Without usage data (--no-usage)
-    # there is nothing to tell them apart, so every user is counted.
-    usage_enabled = not args.no_usage
-    offering_labels = []  # in the order given; used for the offering columns
-    access_emails = set()
-    usage_rows = []
-    counted_memberships = []  # (membership, offering project)
-    unit = None
-    current_month = date.today().strftime("%Y-%m")
+    # there is nothing to tell them apart, so every user is counted. Projects
+    # and memberships are fetched once and shared with the Isambard 3 workbook.
+    ai = None  # the company and non-company workbooks' offerings
+    isambard3 = None
+    project_dates = {}
     if usage_enabled:
-        offerings = [(uuid, uuid) for uuid in args.offering_uuid or []]
-        names = args.offering_name or ([] if args.offering_uuid else DEFAULT_OFFERING_NAMES)
-        offerings += [(resolve_offering_uuid(session, base_url, name), name) for name in names]
-        # project_uuid -> {project, organisation, first_created, offerings}
-        offering_projects = {}
-        for offering_uuid, label in offerings:
-            offering_labels.append(label)
-            eprint(f"\nOffering: {label} ({offering_uuid})")
-            emails, rows, offering_unit = fetch_offering_usage(session, base_url, offering_uuid, email_by_user_uuid)
-            if unit and offering_unit != unit:
-                eprint(f"Warning: {label} measures {USAGE_COMPONENT_TYPE} in {offering_unit}, not {unit}; adding them anyway.")
-            unit = unit or offering_unit
-            access_emails |= emails
-            for r in rows:
-                r["offering"] = label
-            usage_rows += rows
-            for project_uuid, p in fetch_offering_projects(session, base_url, offering_uuid).items():
-                known = offering_projects.setdefault(project_uuid, {**p, "offerings": set()})
-                known["offerings"].add(label)
-                if p["first_created"] and (known["first_created"] is None or p["first_created"] < known["first_created"]):
-                    known["first_created"] = p["first_created"]
         project_dates = fetch_project_dates(session, base_url)
-        for m in fetch_project_members(session, base_url):
-            project = offering_projects.get(m["project_uuid"])
-            if project is None:
-                continue
-            # A revoked role only counts if it outlived the project's first
-            # resource on the offerings, i.e. the user was a member while the
-            # project had access to one.
-            if (
-                not m["is_active"]
-                and m["ended"] is not None
-                and project["first_created"] is not None
-                and m["ended"] < project["first_created"]
-            ):
-                continue
-            counted_memberships.append((m, project))
-        counted_emails = (
-            access_emails
-            | {r["email"] for r in usage_rows if r["email"]}
-            | {email for m, _ in counted_memberships if (email := email_by_user_uuid.get(m["user_uuid"]))}
-        )
+        members = fetch_project_members(session, base_url)
+        ai = collect_offerings(session, base_url, offerings, email_by_user_uuid, members)
+        if isambard3_enabled:
+            isambard3 = collect_offerings(
+                session, base_url, [isambard3_offering], email_by_user_uuid, members, args.isambard3_component_type
+            )
 
-    domain_users = defaultdict(list)
-    no_email = 0
-    not_counted = 0
-    for u in all_users:
-        email = u.get("email") or ""
-        domain = domain_of(email)
-        if domain is None:
-            no_email += 1
-            continue
-        if usage_enabled and email not in counted_emails:
-            not_counted += 1
-            continue
-        domain_users[domain].append(email)
-
+    domain_users, no_email, not_counted = users_by_domain(all_users, ai.counted_emails if ai else None)
     eprint("")
     if no_email:
         eprint(f"({no_email} user(s) had no usable email address — skipped.)")
     if usage_enabled:
         eprint(
             f"Counting {sum(len(e) for e in domain_users.values())} user(s) with an account on, usage on, or a "
-            f"project on {' / '.join(offering_labels)}; leaving out {not_counted} user(s) with none of these."
+            f"project on {' / '.join(ai.labels)}; leaving out {not_counted} user(s) with none of these."
         )
 
     # --- Step 3: classify every domain; merge same_as aliases into one company ---
@@ -832,43 +1057,50 @@ def main():
             f"if you want to hand-attribute any of them to a company."
         )
 
-    # --- Step 4: node-hour usage per company and institution, per offering ---
-    def per_offering(leaf):
-        """key -> offering -> month -> leaf()"""
-        return defaultdict(lambda: defaultdict(lambda: defaultdict(leaf)))
+    def classification_of(domain: str) -> dict:
+        if domain not in classification:  # e.g. a user not counted above — classify anyway
+            classification[domain] = classify(domain, overrides, edugain_scopes)
+        return classification[domain]
 
-    access = defaultdict(set)  # company -> emails with an account on an offering
-    hours = per_offering(Decimal)  # company -> offering -> month -> hours
-    month_users = per_offering(set)  # company -> offering -> month -> emails
-    # (company, project_uuid) -> project/organisation names, month -> hours
-    # (all offerings), offering -> month -> hours, offering -> emails with
-    # usage, emails of current and former members, and the offerings the
-    # project has a resource on or usage for.
-    def new_project():
+    def classified(email: str | None) -> tuple[str, dict] | None:
+        """(domain, classification) for an email, or None without a usable domain."""
+        domain = domain_of(email or "")
+        return None if domain is None else (domain, classification_of(domain))
+
+    def sector_totals(s: OfferingSet) -> dict:
+        """Per sector and offering: hours; per sector: domains and users with usage.
+
+        Companies are keyed by company (aliases merged), excluded domains by domain.
+        """
+        sector_hours = defaultdict(lambda: defaultdict(Decimal))
+        sector_domains = defaultdict(set)
+        sector_users = defaultdict(set)
+        offering_hours = defaultdict(Decimal)  # offering -> all hours
+        unmatched_hours = defaultdict(Decimal)  # offering -> unmatched hours
+        for r in s.usage_rows:
+            offering_hours[r["offering"]] += r["usage"]
+            hit = classified(r["email"])
+            if hit is None:
+                unmatched_hours[r["offering"]] += r["usage"]
+                continue
+            domain, c = hit
+            sector = c["category"]
+            sector_hours[sector][r["offering"]] += r["usage"]
+            sector_domains[sector].add((c.get("same_as") or domain) if sector == "company" else domain)
+            sector_users[sector].add(r["email"])
         return {
-            "uuid": None, "organisation": "", "project": "", "hours": defaultdict(Decimal),
-            "offering_hours": defaultdict(lambda: defaultdict(Decimal)), "offering_users": defaultdict(set),
-            "users": set(), "members": set(), "former_members": set(), "offerings": set(),
+            "hours": sector_hours, "domains": sector_domains, "users": sector_users,
+            "offering_hours": offering_hours, "unmatched_hours": unmatched_hours,
+            "all_hours": sum(offering_hours.values(), Decimal(0)),
         }
 
-    company_projects = defaultdict(new_project)
-    # Same, for excluded (non-company) domains, keyed by institution (see
+    # --- Step 4: node-hour usage per company and institution, per offering ---
+    # Excluded (non-company) domains are keyed by institution (see
     # institution_of) the way same_as aliases are merged into one company.
-    excluded_access = defaultdict(set)
-    excluded_hours = per_offering(Decimal)
-    excluded_month_users = per_offering(set)
-    excluded_projects = defaultdict(new_project)
-    excluded_seen = set()  # excluded domains met through the offerings
+    company_usage = excluded_usage = Usage({}, {}, {}, {})
     unmatched = []
     if usage_enabled:
-        def classified(email: str | None) -> tuple[str, dict] | None:
-            """(domain, classification) for an email, or None without a usable domain."""
-            domain = domain_of(email or "")
-            if domain is None:
-                return None
-            if domain not in classification:  # not in /api/users/ — classify anyway
-                classification[domain] = classify(domain, overrides, edugain_scopes)
-            return domain, classification[domain]
+        excluded_seen = set()  # excluded domains met through the offerings
 
         def company_of(email: str | None) -> str | None:
             """Company key for an email, or None if it isn't a company domain."""
@@ -885,122 +1117,22 @@ def main():
                 return institution_of(*hit)
             return None
 
-        def project_entry(projects, key, project_uuid):
-            p = projects[(key, project_uuid)]
-            p["uuid"] = project_uuid
-            known = offering_projects.get(project_uuid)
-            if known:
-                p["project"] = p["project"] or known["project"]
-                p["organisation"] = p["organisation"] or known["organisation"]
-                p["offerings"] |= known["offerings"]
-            return p
-
-        def add_usage(projects, key, r, month):
-            p = project_entry(projects, key, r.get("project_uuid"))
-            p["organisation"] = r.get("customer_name") or p["organisation"]
-            p["project"] = r.get("project_name") or p["project"]
-            p["offerings"].add(r["offering"])
-            p["hours"][month] += r["usage"]
-            p["offering_hours"][r["offering"]][month] += r["usage"]
-            p["users"].add(r["email"])
-            p["offering_users"][r["offering"]].add(r["email"])
-
-        def add_member(projects, key, project_uuid, email, is_active):
-            p = project_entry(projects, key, project_uuid)
-            p["members" if is_active else "former_members"].add(email)
-
-        for email in access_emails:
-            if company := company_of(email):
-                access[company].add(email)
-            elif institution := excluded_of(email):
-                excluded_access[institution].add(email)
-        for r in usage_rows:
-            if not domain_of(r["email"] or ""):
-                unmatched.append(r)
-                continue
-            month = (r.get("billing_period") or "")[:7]  # YYYY-MM
-            if company := company_of(r["email"]):
-                hours[company][r["offering"]][month] += r["usage"]
-                month_users[company][r["offering"]][month].add(r["email"])
-                add_usage(company_projects, company, r, month)
-            elif institution := excluded_of(r["email"]):
-                excluded_hours[institution][r["offering"]][month] += r["usage"]
-                excluded_month_users[institution][r["offering"]][month].add(r["email"])
-                add_usage(excluded_projects, institution, r, month)
-        for m, _ in counted_memberships:
-            email = email_by_user_uuid.get(m["user_uuid"])
-            if company := company_of(email):
-                add_member(company_projects, company, m["project_uuid"], email, m["is_active"])
-            elif institution := excluded_of(email):
-                add_member(excluded_projects, institution, m["project_uuid"], email, m["is_active"])
+        company_usage = aggregate_usage(ai, company_of, email_by_user_uuid)
+        excluded_usage = aggregate_usage(ai, excluded_of, email_by_user_uuid)
+        unmatched = unmatched_rows(ai)
 
         # A domain found only through the offerings (user missing from
         # /api/users/) still gets a row, with user_count 0.
-        for company in [*access, *hours, *(c for c, _ in company_projects)]:
+        for company in company_usage.keys():
             companies.setdefault(company, companies.default_factory())
         listed = {domain for domain, _, _ in excluded_rows}
         for domain in sorted(excluded_seen - listed):
             excluded_rows.append((domain, [], classification[domain]))
 
-        def totals(hours_):
-            return {k: sum((h for months in o.values() for h in months.values()), Decimal(0)) for k, o in hours_.items()}
+        ai_sectors = sector_totals(ai)
 
-        company_hours = totals(hours)
-        institution_hours = totals(excluded_hours)
-
-        # Per sector and offering: hours; per sector: domains and users with
-        # usage. Companies are keyed by company (aliases merged), excluded
-        # domains by domain.
-        sector_hours = defaultdict(lambda: defaultdict(Decimal))
-        sector_domains = defaultdict(set)
-        sector_users = defaultdict(set)
-        offering_hours = defaultdict(Decimal)  # offering -> all hours
-        unmatched_hours = defaultdict(Decimal)  # offering -> unmatched hours
-        for r in usage_rows:
-            offering_hours[r["offering"]] += r["usage"]
-            hit = classified(r["email"])
-            if hit is None:
-                unmatched_hours[r["offering"]] += r["usage"]
-                continue
-            domain, c = hit
-            sector = c["category"]
-            sector_hours[sector][r["offering"]] += r["usage"]
-            sector_domains[sector].add((c.get("same_as") or domain) if sector == "company" else domain)
-            sector_users[sector].add(r["email"])
-        all_hours = sum(offering_hours.values(), Decimal(0))
-
-    # Non-company domains grouped by institution. An institution's category is
-    # that of its domains (by user count, should they ever differ).
-    institutions = defaultdict(lambda: {"emails": [], "merged": [], "notes": [], "matched_by": [], "domains": []})
-    for domain, emails, c in sorted(excluded_rows, key=lambda r: r[0]):
-        key = institution_of(domain, c)
-        inst = institutions[key]
-        inst["emails"].extend(emails)
-        inst["domains"].append((domain, c, len(emails)))
-        if domain != key:
-            inst["merged"].append(domain)
-        for field, value in (("notes", c.get("note")), ("matched_by", c["matched_by"])):
-            if value and value not in inst[field]:
-                inst[field].append(value)
-    for inst in institutions.values():
-        users_by_category = defaultdict(int)
-        for _, c, n in inst["domains"]:
-            users_by_category[c["category"]] += n
-        inst["category"] = min(users_by_category, key=lambda cat: (-users_by_category[cat], cat))
-
-    # Projects (and their organisations) ordered by the hours recorded against
-    # them, then by name for member-only projects.
-    def project_order(p):
-        return (-sum(p["hours"].values(), Decimal(0)), p["organisation"], p["project"])
-
-    def projects_by_key(projects: dict) -> dict[str, list]:
-        grouped = defaultdict(list)
-        for (key, _), p in sorted(projects.items(), key=lambda kv: project_order(kv[1])):
-            grouped[key].append(p)
-        return grouped
-
-    projects_by_company = projects_by_key(company_projects)
-    projects_by_institution = projects_by_key(excluded_projects)
+    # Non-company domains grouped by institution.
+    institutions = group_institutions(excluded_rows)
 
     eprint(f"\n=== Summary ===")
     eprint(f"Domain-distinct company count: {len(companies)}")
@@ -1019,41 +1151,42 @@ def main():
     new_header = ["new"] if previous is not None else []
     new_width = [16] if previous is not None else []
     if usage_enabled:
+        company_hours = company_usage.total_hours
+        institution_hours = excluded_usage.total_hours
         company_total = sum(company_hours.values(), Decimal(0))
         non_company_total = sum(institution_hours.values(), Decimal(0))
-        unmatched_total = sum(unmatched_hours.values(), Decimal(0))
-        eprint(f"Companies with an account on the offerings: {len(access)}")
+        unmatched_total = sum(ai_sectors["unmatched_hours"].values(), Decimal(0))
+        hours_label = f"{ai.component_type} {ai.unit}"
+        eprint(f"Companies with an account on the offerings: {len(company_usage.access)}")
         eprint(f"Companies with usage on the offerings: {sum(1 for h in company_hours.values() if h > 0)}")
-        eprint(f"Company {USAGE_COMPONENT_TYPE} {unit}: {company_total:,.2f}")
-        eprint(f"Non-company {USAGE_COMPONENT_TYPE} {unit} (academic, government, ...): {non_company_total:,.2f}")
-        for label in offering_labels:
-            eprint(f"{label} {USAGE_COMPONENT_TYPE} {unit}: {offering_hours[label]:,.2f}")
+        eprint(f"Company {hours_label}: {company_total:,.2f}")
+        eprint(f"Non-company {hours_label} (academic, government, ...): {non_company_total:,.2f}")
+        for label in ai.labels:
+            eprint(f"{label} {hours_label}: {ai_sectors['offering_hours'][label]:,.2f}")
         eprint(
-            f"All {USAGE_COMPONENT_TYPE} {unit}: {all_hours:,.2f} "
+            f"All {hours_label}: {ai_sectors['all_hours']:,.2f} "
             f"(= company + non-company + unmatched: {company_total + non_company_total + unmatched_total:,.2f})"
         )
         if unmatched:
             eprint(
-                f"Unmatched: {len(unmatched)} usage row(s), {unmatched_total:,.2f} {unit} — "
+                f"Unmatched: {len(unmatched)} usage row(s), {unmatched_total:,.2f} {ai.unit} — "
                 f"no email could be found for the user; see the 'Unmatched usage' sheet."
             )
-        if any((r.get("billing_period") or "").startswith(current_month) for r in usage_rows):
+        if any((r.get("billing_period") or "").startswith(current_month) for r in ai.usage_rows):
             eprint(f"Note: {current_month} is the current month and still accumulating usage.")
 
-    # --- Output: two workbooks with the same layout, one for company domains
-    # and one for non-company domains grouped by institution ---
+    # --- Output: the company and non-company workbooks share one layout, and
+    # the Isambard 3 workbook uses the non-company one ---
     # Domain sheets are sorted by user_count desc so the biggest,
     # most-obviously-real entries are at the top and the single-user long tail
     # (most likely to contain the false positives/negatives called out above)
     # is at the bottom where it's easiest to eyeball in one pass.
 
-    usage_header = (
-        [f"{USAGE_COMPONENT_TYPE}_{unit}", "first_project_added", "first_usage_month", "last_usage_month", "active_months",
-         "users_with_access", "users_with_usage", "organisations", "project_count", "projects"]
-        if usage_enabled
-        else []
-    )
-    usage_widths = [16, 20, 18, 18, 14, 18, 17, 50, 14, 60] if usage_enabled else []
+    def usage_header(s: OfferingSet) -> list[str]:
+        return [s.hours_col, "first_project_added", "first_usage_month", "last_usage_month", "active_months",
+                "users_with_access", "users_with_usage", "organisations", "project_count", "projects"]
+
+    usage_widths = [16, 20, 18, 18, 14, 18, 17, 50, 14, 60]
 
     def capped(items: list[str]) -> str:
         """The first LIST_LIMIT items (most-used first), then '(+N more)'."""
@@ -1081,33 +1214,39 @@ def main():
             capped([p["project"] for p in projects]),
         ]
 
-    def write_domain_sheet(sheet, rows, lead_header, lead_widths, tail_header, tail_widths):
-        """Shared layout of the Company domains and Non-company domains sheets.
+    def write_domain_sheet(sheet, s, rows, lead_header, lead_widths, tail_header, tail_widths, review=True):
+        """Shared layout of the domain sheets (Company domains, Non-company domains, Domains).
 
         domain, [new], <lead columns>, user_count, <usage columns>, <tail columns>, [emails].
         rows: (domain, new cell, lead cells, emails, access emails, projects, tail cells),
-        written in the given order; usage columns are computed from the projects only.
+        written in the given order; usage columns (only with an OfferingSet s) are
+        computed from the projects only. The new column needs review and a previous report.
         """
+        with_new = review and bool(new_header)
         sheet.append(
-            ["domain", *new_header, *lead_header, "user_count"] + usage_header + tail_header
+            ["domain", *(new_header if with_new else []), *lead_header, "user_count"]
+            + (usage_header(s) if s else []) + tail_header
             + (["emails"] if args.include_emails else [])
         )
         for domain, new_cell, lead, emails, access_emails, projects, tail in rows:
-            row = [domain, *([new_cell] if new_header else []), *lead, len(emails)]
-            if usage_enabled:
+            row = [domain, *([new_cell] if with_new else []), *lead, len(emails)]
+            if s:
                 row += usage_cells(access_emails, projects)
             row += tail
             if args.include_emails:
                 row.append(", ".join(sorted(emails)))
             sheet.append(row)
-        widths = [30, *new_width, *lead_widths, 12] + usage_widths + tail_widths + ([80] if args.include_emails else [])
+        widths = (
+            [30, *(new_width if with_new else []), *lead_widths, 12] + (usage_widths if s else []) + tail_widths
+            + ([80] if args.include_emails else [])
+        )
         for i, width in enumerate(widths):
             sheet.column_dimensions[get_column_letter(i + 1)].width = width
 
     def company_rows():
         return [
-            (d, review_status(d, "company"), [], c["emails"], access.get(d, set()), projects_by_company[d],
-             [", ".join(sorted(c["merged"])), "; ".join(c["notes"])])
+            (d, review_status(d, "company"), [], c["emails"], company_usage.access.get(d, set()),
+             company_usage.projects_by_key[d], [", ".join(sorted(c["merged"])), "; ".join(c["notes"])])
             for d, c in sorted(companies.items(), key=lambda kv: (-len(kv[1]["emails"]), kv[0]))
         ]
 
@@ -1119,37 +1258,36 @@ def main():
             return flagged[0][1]
         return "; ".join(f"{d}: {status}" for d, status in flagged)
 
-    def institution_rows():
+    def institution_rows(institutions_, usage, review=True):
         return [
-            (key, institution_review(inst), [inst["category"]], inst["emails"], excluded_access.get(key, set()),
-             projects_by_institution[key],
+            (key, institution_review(inst) if review else "", [inst["category"]], inst["emails"],
+             usage.access.get(key, set()), usage.projects_by_key[key],
              [", ".join(sorted(inst["merged"])), "; ".join(inst["matched_by"]), "; ".join(inst["notes"])])
             for key, inst in sorted(
-                institutions.items(), key=lambda kv: (kv[1]["category"], -len(kv[1]["emails"]), kv[0])
+                institutions_.items(), key=lambda kv: (kv[1]["category"], -len(kv[1]["emails"]), kv[0])
             )
         ]
 
-    hours_col = f"{USAGE_COMPONENT_TYPE}_{unit}"
-
-    def write_monthly_sheet(sheet, entity, hours_, month_users_, entity_hours):
-        sheet.append([entity, "offering", "month", hours_col, "users", "partial_month"])
-        for key in sorted(hours_, key=lambda k: (-entity_hours[k], k)):
-            for offering in [o for o in offering_labels if o in hours_[key]]:
-                for month in sorted(hours_[key][offering]):
+    def write_monthly_sheet(sheet, s, entity, usage):
+        sheet.append([entity, "offering", "month", s.hours_col, "users", "partial_month"])
+        for key in sorted(usage.hours, key=lambda k: (-usage.total_hours[k], k)):
+            for offering in [o for o in s.labels if o in usage.hours[key]]:
+                for month in sorted(usage.hours[key][offering]):
                     sheet.append([
                         key,
                         offering,
                         month,
-                        float(hours_[key][offering][month]),
-                        len(month_users_[key][offering][month]),
+                        float(usage.hours[key][offering][month]),
+                        len(usage.month_users[key][offering][month]),
                         "yes" if month == current_month else "",
                     ])
         for col, width in zip("ABCDEF", (30, 22, 10, 16, 8, 14)):
             sheet.column_dimensions[col].width = width
 
-    def write_by_month_sheet(sheet, entities, hours_, month_users_):
+    def write_by_month_sheet(sheet, s, entities, usage):
         """Per month, across all entities and offerings."""
-        sheet.append(["month", hours_col, f"{entities}_active", "users_active", "partial_month"])
+        hours_, month_users_ = usage.hours, usage.month_users
+        sheet.append(["month", s.hours_col, f"{entities}_active", "users_active", "partial_month"])
         months = sorted({m for o in hours_.values() for months in o.values() for m in months})
         for month in months:
             month_hours = {k: sum((o[month] for o in hours_[k].values() if month in o), Decimal(0)) for k in hours_}
@@ -1164,7 +1302,7 @@ def main():
         for col, width in zip("ABCDE", (10, 16, 22, 14, 14)):
             sheet.column_dimensions[col].width = width
 
-    def write_projects_sheet(sheet, entity, projects_by, entity_hours, keep=lambda p: True):
+    def write_projects_sheet(sheet, s, entity, usage, keep=lambda p: True):
         """One row per entity per offering project per offering, for the projects keep() accepts.
 
         Hours, users with usage and usage months are the offering's; members are
@@ -1172,16 +1310,17 @@ def main():
         project, or, without usage there, for each offering the project has.
         """
         sheet.append([
-            entity, "offering", "organisation", "project", "project_start_date", "project_end_date", hours_col,
+            entity, "offering", "organisation", "project", "project_start_date", "project_end_date", s.hours_col,
             "users_with_usage", "current_members", "former_members", "first_usage_month", "last_usage_month",
         ])
         written = 0
-        for key in sorted(projects_by, key=lambda k: (-entity_hours.get(k, 0), k)):
+        projects_by = usage.projects_by_key
+        for key in sorted(projects_by, key=lambda k: (-usage.total_hours.get(k, 0), k)):
             for p in projects_by[key]:
                 if not keep(p):
                     continue
                 used_offerings = {o for o, months in p["offering_hours"].items() if any(months.values())}
-                for offering in [o for o in offering_labels if o in (used_offerings or p["offerings"])]:
+                for offering in [o for o in s.labels if o in (used_offerings or p["offerings"])]:
                     used = months_with_usage(p["offering_hours"][offering])
                     sheet.append([
                         key,
@@ -1202,11 +1341,11 @@ def main():
             sheet.column_dimensions[col].width = width
         return written
 
-    def write_unmatched_sheet(sheet):
+    def write_unmatched_sheet(sheet, s, unmatched_):
         sheet.append(
-            ["month", "offering", hours_col, "organisation", "project"] + (["username"] if args.include_emails else [])
+            ["month", "offering", s.hours_col, "organisation", "project"] + (["username"] if args.include_emails else [])
         )
-        for r in sorted(unmatched, key=lambda r: (r.get("billing_period") or "", r["offering"], r.get("project_name") or "")):
+        for r in sorted(unmatched_, key=lambda r: (r.get("billing_period") or "", r["offering"], r.get("project_name") or "")):
             row = [
                 (r.get("billing_period") or "")[:7], r["offering"], float(r["usage"]),
                 r.get("customer_name"), r.get("project_name"),
@@ -1217,31 +1356,33 @@ def main():
         for col, width in zip("ABCDEF", (10, 22, 16, 40, 40, 30)):
             sheet.column_dimensions[col].width = width
 
-    def write_sector_totals_sheet(sheet):
+    def write_sector_totals_sheet(sheet, s, sectors):
         """Hours per sector, per offering and in total, with each sector's share of the total."""
+        hours_col = s.hours_col
         sheet.append(
-            ["sector", *(f"{hours_col} ({o})" for o in offering_labels), hours_col,
+            ["sector", *(f"{hours_col} ({o})" for o in s.labels), hours_col,
              "share_of_per_user_total", "domains_with_usage", "users_with_usage"]
         )
 
         def share(h):
-            return round(float(h / all_hours), 4) if all_hours else None
+            return round(float(h / sectors["all_hours"]), 4) if sectors["all_hours"] else None
 
         def hours_cells(by_offering):
             total = sum(by_offering.values(), Decimal(0))
-            return [*(float(by_offering.get(o, Decimal(0))) for o in offering_labels), float(total), share(total)]
+            return [*(float(by_offering.get(o, Decimal(0))) for o in s.labels), float(total), share(total)]
 
         for sector in SECTORS:
-            sheet.append(
-                [sector, *hours_cells(sector_hours[sector]), len(sector_domains[sector]), len(sector_users[sector])]
-            )
-        sheet.append(["unmatched (no email)", *hours_cells(unmatched_hours), None, None])
-        sheet.append(["TOTAL (per-user usage)", *hours_cells(offering_hours), None, None])
-        share_col = len(offering_labels) + 3
+            sheet.append([
+                sector, *hours_cells(sectors["hours"][sector]),
+                len(sectors["domains"][sector]), len(sectors["users"][sector]),
+            ])
+        sheet.append(["unmatched (no email)", *hours_cells(sectors["unmatched_hours"]), None, None])
+        sheet.append(["TOTAL (per-user usage)", *hours_cells(sectors["offering_hours"]), None, None])
+        share_col = len(s.labels) + 3
         for row in sheet.iter_rows(min_row=2, min_col=share_col, max_col=share_col):
             for cell in row:
                 cell.number_format = "0.0%"
-        widths = [28, *([30] * len(offering_labels)), 16, 24, 20, 18]
+        widths = [28, *([30] * len(s.labels)), 16, 24, 20, 18]
         for i, width in enumerate(widths):
             sheet.column_dimensions[get_column_letter(i + 1)].width = width
 
@@ -1251,23 +1392,20 @@ def main():
     ws.title = "Company domains"
     # Every company usage row lands in exactly one project, so summing a
     # company's projects gives the same totals as its overall usage.
-    write_domain_sheet(ws, company_rows(), [], [], ["merged_domains", "note"], [30, 50])
+    write_domain_sheet(ws, ai, company_rows(), [], [], ["merged_domains", "note"], [30, 50])
     if usage_enabled:
         def in_sovereign(p):
             return p["organisation"] == SOVEREIGN_AI_ORGANISATION
 
-        n = write_projects_sheet(
-            wb.create_sheet("Sovereign AI"), "company", projects_by_company, company_hours, in_sovereign
-        )
+        n = write_projects_sheet(wb.create_sheet("Sovereign AI"), ai, "company", company_usage, in_sovereign)
         eprint(f"{SOVEREIGN_AI_ORGANISATION}: {n} company/project row(s).")
         write_projects_sheet(
-            wb.create_sheet("Other projects"), "company", projects_by_company, company_hours,
-            lambda p: not in_sovereign(p),
+            wb.create_sheet("Other projects"), ai, "company", company_usage, lambda p: not in_sovereign(p)
         )
-        write_monthly_sheet(wb.create_sheet("Monthly usage"), "company", hours, month_users, company_hours)
-        write_by_month_sheet(wb.create_sheet("By month"), "companies", hours, month_users)
-        write_unmatched_sheet(wb.create_sheet("Unmatched usage"))
-        write_sector_totals_sheet(wb.create_sheet("Sector totals"))
+        write_monthly_sheet(wb.create_sheet("Monthly usage"), ai, "company", company_usage)
+        write_by_month_sheet(wb.create_sheet("By month"), ai, "companies", company_usage)
+        write_unmatched_sheet(wb.create_sheet("Unmatched usage"), ai, unmatched)
+        write_sector_totals_sheet(wb.create_sheet("Sector totals"), ai, ai_sectors)
     wb.save(args.output)
 
     # Non-company workbook: same layout, one row per institution. The second
@@ -1277,7 +1415,7 @@ def main():
     ws = wb.active
     ws.title = "Non-company domains"
     write_domain_sheet(
-        ws, institution_rows(),
+        ws, ai, institution_rows(institutions, excluded_usage),
         ["category"], [14],
         ["merged_domains", "matched_by", "note"], [30, 30, 50],
     )
@@ -1285,22 +1423,102 @@ def main():
         def in_bristol(p):
             return p["organisation"] == BRISTOL_ORGANISATION
 
-        n = write_projects_sheet(
-            wb.create_sheet(BRISTOL_SHEET), "institution", projects_by_institution, institution_hours, in_bristol
-        )
+        n = write_projects_sheet(wb.create_sheet(BRISTOL_SHEET), ai, "institution", excluded_usage, in_bristol)
         eprint(f"{BRISTOL_ORGANISATION}: {n} institution/project row(s).")
         if not n:
             eprint(f"Warning: no non-company usage or members in organisation {BRISTOL_ORGANISATION!r} — check the name.")
         write_projects_sheet(
-            wb.create_sheet("Other projects"), "institution", projects_by_institution, institution_hours,
-            lambda p: not in_bristol(p),
+            wb.create_sheet("Other projects"), ai, "institution", excluded_usage, lambda p: not in_bristol(p)
         )
-        write_monthly_sheet(
-            wb.create_sheet("Monthly usage"), "institution", excluded_hours, excluded_month_users, institution_hours
-        )
-        write_by_month_sheet(wb.create_sheet("By month"), "institutions", excluded_hours, excluded_month_users)
-        write_sector_totals_sheet(wb.create_sheet("Sector totals"))
+        write_monthly_sheet(wb.create_sheet("Monthly usage"), ai, "institution", excluded_usage)
+        write_by_month_sheet(wb.create_sheet("By month"), ai, "institutions", excluded_usage)
+        write_sector_totals_sheet(wb.create_sheet("Sector totals"), ai, ai_sectors)
     wb.save(non_company_output)
+
+    # Isambard 3 workbook: the non-company workbook's layout, but nothing is
+    # left out as a company. Every counted user's domain is grouped by
+    # institution, so a company (not expected here) is just another row with
+    # category "company", and the totals don't depend on domain_overrides.csv:
+    # the overrides and eduGAIN only set the category column and merge a
+    # university's domains into one row. Hence no new column either.
+    if isambard3:
+        label = isambard3.labels[0]
+        isambard3_seen = set()  # domains met through the offering
+
+        def isambard3_institution_of(email: str | None) -> str | None:
+            hit = classified(email)
+            if hit is None:
+                return None
+            isambard3_seen.add(hit[0])
+            return institution_of(*hit)
+
+        isambard3_usage = aggregate_usage(isambard3, isambard3_institution_of, email_by_user_uuid)
+        isambard3_domain_users, _, isambard3_not_counted = users_by_domain(all_users, isambard3.counted_emails)
+        isambard3_rows = [(d, emails, classification_of(d)) for d, emails in isambard3_domain_users.items()]
+        # A domain found only through the offering (user missing from /api/users/) gets a row with user_count 0.
+        isambard3_rows += [(d, [], classification_of(d)) for d in sorted(isambard3_seen - isambard3_domain_users.keys())]
+        isambard3_institutions = group_institutions(isambard3_rows)
+        isambard3_unmatched = unmatched_rows(isambard3)
+        isambard3_sectors = sector_totals(isambard3)
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Domains"
+        write_domain_sheet(
+            ws, isambard3, institution_rows(isambard3_institutions, isambard3_usage, review=False),
+            ["category"], [14],
+            ["merged_domains", "matched_by", "note"], [30, 30, 50],
+            review=False,
+        )
+
+        def in_isambard3_bristol(p):
+            return p["organisation"] == ISAMBARD3_ORGANISATION
+
+        n_isambard3_bristol = write_projects_sheet(
+            wb.create_sheet(ISAMBARD3_SHEET), isambard3, "institution", isambard3_usage, in_isambard3_bristol
+        )
+        write_projects_sheet(
+            wb.create_sheet("Other projects"), isambard3, "institution", isambard3_usage,
+            lambda p: not in_isambard3_bristol(p),
+        )
+        write_monthly_sheet(wb.create_sheet("Monthly usage"), isambard3, "institution", isambard3_usage)
+        write_by_month_sheet(wb.create_sheet("By month"), isambard3, "institutions", isambard3_usage)
+        write_unmatched_sheet(wb.create_sheet("Unmatched usage"), isambard3, isambard3_unmatched)
+        write_sector_totals_sheet(wb.create_sheet("Sector totals"), isambard3, isambard3_sectors)
+        wb.save(isambard3_output)
+
+        hours_label = f"{isambard3.component_type} {isambard3.unit}"
+        institution_total = sum(isambard3_usage.total_hours.values(), Decimal(0))
+        unmatched_total = sum(isambard3_sectors["unmatched_hours"].values(), Decimal(0))
+        eprint(f"\n=== {label} ===")
+        eprint(
+            f"Counting {sum(len(e) for e in isambard3_domain_users.values())} user(s) with an account on, usage on, "
+            f"or a project on {label}; leaving out {isambard3_not_counted} user(s) with none of these."
+        )
+        eprint(f"Institutions: {len(isambard3_institutions)} (from {len(isambard3_rows)} domain(s))")
+        eprint(
+            f"All {hours_label}: {isambard3_sectors['all_hours']:,.2f} "
+            f"(= institutions + unmatched: {institution_total + unmatched_total:,.2f})"
+        )
+        if isambard3_unmatched:
+            eprint(
+                f"Unmatched: {len(isambard3_unmatched)} usage row(s), {unmatched_total:,.2f} {isambard3.unit} — "
+                f"see the 'Unmatched usage' sheet."
+            )
+        if not isambard3.usage_rows:
+            eprint(
+                f"Warning: no non-zero '{isambard3.component_type}' usage on {label} — check "
+                f"--isambard3-component-type."
+            )
+        eprint(f"{ISAMBARD3_ORGANISATION}: {n_isambard3_bristol} institution/project row(s).")
+        if not n_isambard3_bristol:
+            eprint(f"Warning: no usage or members in organisation {ISAMBARD3_ORGANISATION!r} — check the name.")
+        company_rows_ = sorted(k for k, inst in isambard3_institutions.items() if inst["category"] == "company")
+        if company_rows_:
+            eprint(
+                f"Note: {len(company_rows_)} row(s) on {label} have category 'company' (no rule recognised them "
+                f"as non-company): {capped(company_rows_)}. Their usage is included either way."
+            )
 
     to_review = sorted(
         [(d, "company", len(c["emails"])) for d, c in companies.items()]
@@ -1311,8 +1529,8 @@ def main():
         eprint("\n(Pass --previous LAST_MONTH.xlsx to flag domains that are new since that report.)")
     elif flagged:
         eprint(
-            f"\n{len(flagged)} domain(s) new or changed since {args.previous.name} (new column in both workbooks); "
-            f"add an override to {args.overrides.name} for any that are classified wrongly:"
+            f"\n{len(flagged)} domain(s) new or changed since {args.previous.name} (new column in the company and "
+            f"non-company workbooks); add an override to {args.overrides.name} for any that are classified wrongly:"
         )
         for d, cat, n, status in flagged:
             eprint(f"  {d}: {cat}, {n} user(s) [{status}]")
@@ -1321,10 +1539,11 @@ def main():
 
     eprint(
         f"\n{len(companies)} candidate company domain(s) written to {args.output}, "
-        f"{len(institutions)} non-company institution(s) to {non_company_output}. "
-        f"Review single-user domains especially closely — they're the likeliest "
-        f"false positives (personal-looking domain, contractor, typo) or, if a "
-        f"generic-looking address was actually a company alias, false negatives."
+        f"{len(institutions)} non-company institution(s) to {non_company_output}"
+        + (f", {len(isambard3_institutions)} {label} institution(s) to {isambard3_output}" if isambard3 else "")
+        + ". Review single-user domains especially closely — they're the likeliest "
+        "false positives (personal-looking domain, contractor, typo) or, if a "
+        "generic-looking address was actually a company alias, false negatives."
     )
 
 

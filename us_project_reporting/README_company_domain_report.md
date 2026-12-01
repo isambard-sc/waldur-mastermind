@@ -7,7 +7,9 @@ offering, organisation, project and month. Only people who have used, or been
 given access to, one of those offerings are counted (see
 [Who is counted](#who-is-counted)). It writes two Excel workbooks with the same
 layout: one for companies and one for everything else (universities, research
-institutes, government, ...), grouped by institution.
+institutes, government, ...), grouped by institution. A third workbook covers
+**Isambard 3** in the second one's layout, with every domain kept (see
+[Isambard 3 workbook](#isambard-3-workbook)).
 
 `verify_usage_totals.py` is a separate cross-check of the usage numbers (see
 [Verifying the usage totals](#verifying-the-usage-totals)).
@@ -48,9 +50,10 @@ WALDUR_TOKEN=<staff token> uv run company_domain_report.py
 - Run it as `uv run company_domain_report.py`, not `uv run python ...`. Inside a
   checkout of the main project, `uv run python` picks up the project's own
   `pyproject.toml` and tries to build its dependencies.
-- It writes `company_domains_YYYY-MM-DD.xlsx` and
-  `non_company_domains_YYYY-MM-DD.xlsx` in the current directory (today's date,
-  so two runs in one month do not overwrite each other). Progress and a summary
+- It writes `company_domains_YYYY-MM-DD.xlsx`,
+  `non_company_domains_YYYY-MM-DD.xlsx` and `isambard3_domains_YYYY-MM-DD.xlsx`
+  in the current directory (today's date, so two runs in one month do not
+  overwrite each other). Progress and a summary
   go to stderr.
 - A run takes a few minutes. The usage fetch is the slow part, and grows with
   the number of months of history.
@@ -64,7 +67,7 @@ WALDUR_TOKEN=<staff token> uv run company_domain_report.py
   `--offering-name` or `--offering-uuid` (see
   [Command-line options](#command-line-options)).
 
-Emails are **not** written to either workbook unless you pass `--include-emails`.
+Emails are **not** written to any workbook unless you pass `--include-emails`.
 
 ## Why this is an estimate
 
@@ -251,22 +254,23 @@ with placeholder names; they still count as users of their email domain.
 
 ## Workbook sheets and columns
 
-Each run writes two workbooks with the same layout. The two domain sheets share
-one set of columns, the four projects sheets share theirs, and so do the monthly
+Each run writes three workbooks with the same layout. The domain sheets share
+one set of columns, the projects sheets share theirs, and so do the monthly
 and by-month sheets. In each workbook the second sheet holds the projects of one
 large organisation, and the third holds every other project.
 
-| Company workbook (`company_domains_*.xlsx`) | Non-company workbook (`non_company_domains_*.xlsx`) |
-|---|---|
-| Company domains | Non-company domains |
-| Sovereign AI (projects) | UoB (Isambard-AI) projects |
-| Other projects | Other projects |
-| Monthly usage | Monthly usage |
-| By month | By month |
-| Unmatched usage | |
-| Sector totals | Sector totals (identical) |
+| Company workbook (`company_domains_*.xlsx`) | Non-company workbook (`non_company_domains_*.xlsx`) | Isambard 3 workbook (`isambard3_domains_*.xlsx`) |
+|---|---|---|
+| Company domains | Non-company domains | Domains |
+| Sovereign AI (projects) | UoB (Isambard-AI) projects | UoB (Isambard 3) projects |
+| Other projects | Other projects | Other projects |
+| Monthly usage | Monthly usage | Monthly usage |
+| By month | By month | By month |
+| Unmatched usage | | Unmatched usage |
+| Sector totals | Sector totals (identical) | Sector totals (Isambard 3) |
 
-With `--no-usage` each workbook has only its first sheet, without the usage columns.
+With `--no-usage` the first two workbooks have only their first sheet, without
+the usage columns, and the Isambard 3 workbook is not written.
 
 ### Company workbook
 
@@ -397,6 +401,41 @@ As in the company workbook, per institution.
 
 Identical to the company workbook's.
 
+### Isambard 3 workbook
+
+Usage of the **Isambard 3** offering, in the non-company workbook's layout. It is
+built separately from the other two: only Isambard 3's accounts, usage and
+projects decide who is counted (the rules in [Who is counted](#who-is-counted),
+applied to Isambard 3 alone), and none of it is in the Isambard-AI figures.
+
+**No domain is filtered out.** Companies are not expected on Isambard 3, so
+instead of splitting company and non-company domains, every counted user's
+domain is grouped by institution (see [Grouping by institution](#grouping-by-institution)).
+A company that did use it is just another row, with category `company`, and the
+run prints its name. As a result the totals do not depend on
+`domain_overrides.csv` being up to date: the overrides and eduGAIN only set the
+`category` column and merge an institution's domains into one row. A missing
+override can, at worst, give a row the wrong label or split one institution
+over two rows, without losing any hours. The workbook total always equals the
+offering's per-user total.
+
+- **Domains**: as Non-company domains, but every category, `company` included,
+  and without the `new` column. Domains are reviewed through the other two
+  workbooks only.
+- **UoB (Isambard 3) projects**: projects in the **University of Bristol
+  (Isambard 3)** organisation. If nothing matches the name, the run prints a
+  warning.
+- **Other projects**, **Monthly usage**, **By month**: as in the non-company
+  workbook.
+- **Unmatched usage**: Isambard 3 usage rows with no email for the user.
+- **Sector totals**: per category for Isambard 3, with an unmatched row and the
+  per-user TOTAL.
+
+Usage is the `node` component, as for Isambard-AI. If the run warns that there is
+no usage on Isambard 3, the offering may record another component: pass
+`--isambard3-component-type`. The column headers follow the component type and
+unit (e.g. `node_hours`).
+
 ## Monthly workflow
 
 1. **Run the script** with a staff token. It saves the two dated workbooks and
@@ -407,7 +446,9 @@ Identical to the company workbook's.
    `--no-previous` to skip the comparison. Reports from before the split, which
    had an Excluded sheet instead of a second workbook, still work as a baseline.
 2. **Look at the `new` column** on Company domains and Non-company domains (the
-   end of the run's output lists the same domains). Flagged rows are domains that
+   end of the run's output lists the same domains). The Isambard 3 workbook needs
+   no review, as no row is filtered out. Check only that the run printed no
+   `category 'company'` note for it. Flagged rows are domains that
    appeared since last month, or whose category changed.
 3. **Decide for each flagged domain** whether its category is right, using the
    domain, organisations and projects, the note, `matched_by`, and a web search if
@@ -442,6 +483,10 @@ maintain it, and last month's report already records what is new.
 | `--no-usage` | Domain list only; skip every offering, usage, project and membership request. With nothing to tell who is connected to the offerings, every user on Waldur is counted. |
 | `--offering-name NAME` | Offering to report on. Repeat for several. Default: `Isambard-AI Phase 1` and `Isambard-AI Phase 2`. Giving any `--offering-name` or `--offering-uuid` replaces the default list. |
 | `--offering-uuid UUID` | Same, by UUID (skips the name lookup; the UUID is used as the offering's label). Repeatable, and can be combined with `--offering-name`. |
+| `--isambard3-offering-name NAME` | Offering for the Isambard 3 workbook (default `Isambard 3`). |
+| `--isambard3-offering-uuid UUID` | Same, by UUID (skips the name lookup). |
+| `--isambard3-component-type TYPE` | Usage component added up for Isambard 3 (default `node`). |
+| `--no-isambard3` | Don't write the Isambard 3 workbook (or make its requests). |
 
 ## Backend load
 
@@ -461,7 +506,7 @@ username, allocation and billing month) and the project memberships.
 | Endpoint | How it is requested | Notes |
 |----------|---------------------|-------|
 | `/api/users/` | `field=uuid,email` | Only the two fields needed. |
-| `/api/marketplace-offering-users/` | `offering_uuid`, `field=uuid,username,user_uuid` | Once per offering. |
+| `/api/marketplace-offering-users/` | `offering_uuid`, `field=uuid,username,user_uuid` | Once per offering (Isambard 3 included). |
 | `/api/marketplace-component-user-usages/` | `offering_uuid`, `type=node`, field-restricted | The largest request, once per offering. One extra one-row request per offering reads the unit and `X-Result-Count`. |
 | `/api/marketplace-resources/` | `offering_uuid`, field-restricted | Once per offering. |
 | `/api/projects/` | `include_terminated=true`, `field=uuid,created,start_date,end_date` | Needed for ended projects too. |
@@ -472,8 +517,9 @@ Other measures:
 - **Server-side filtering and field restriction.** Waldur's list endpoints accept
   `field=` (a restricted serializer), so each request names the fields it needs.
   Usage is filtered by offering and component type rather than fetched in full
-  and filtered locally. Adding Phase 1 added one pass over each offering-specific
-  endpoint; users, projects and memberships are still fetched once.
+  and filtered locally. Adding Phase 1, and then Isambard 3, each added one pass
+  over each offering-specific endpoint; users, projects and memberships are
+  still fetched once and shared by all three workbooks.
 - **Maximum page size.** The server's pagination caps `page_size` at 300, which
   is what is requested, so the number of round trips is minimal.
 - **`--no-usage`** skips every offering, usage, project and membership request
@@ -643,4 +689,4 @@ per-user TOTAL: they should match.
 | `domain_overrides.csv` | Manual domain decisions. Commit changes. |
 | `verify_usage_totals.py` | Cross-check against allocation-level usage. Imports helpers from the report script, so keep them together. |
 | `edugain_scopes.json` | Generated cache of eduGAIN scopes. Not committed. |
-| `company_domains_YYYY-MM-DD.xlsx`, `non_company_domains_YYYY-MM-DD.xlsx` | Generated reports. Not committed. |
+| `company_domains_YYYY-MM-DD.xlsx`, `non_company_domains_YYYY-MM-DD.xlsx`, `isambard3_domains_YYYY-MM-DD.xlsx` | Generated reports. Not committed. |
