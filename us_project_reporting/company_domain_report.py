@@ -29,8 +29,8 @@ Usage:
 The Waldur API token (staff) can also be provided via the WALDUR_TOKEN
 environment variable, or entered interactively when prompted.
 
-Example (monthly run; writes company_domains_<today>.xlsx,
-non_company_domains_<today>.xlsx and isambard3_domains_<today>.xlsx, and
+Example (monthly run; writes iai_company_domains_<today>.xlsx,
+iai_non_company_domains_<today>.xlsx and i3_domains_<today>.xlsx, and
 compares the first two with the most recent earlier dated report in the same
 folder):
     WALDUR_TOKEN=abc123 uv run company_domain_report.py
@@ -135,8 +135,10 @@ _GENERIC_PROVIDERS = {
 }
 
 OVERRIDES_PATH = Path(__file__).with_name("domain_overrides.csv")
-REPORT_PREFIX = "company_domains_"  # default report name: company_domains_YYYY-MM-DD.xlsx
-NON_COMPANY_PREFIX = "non_company_domains_"  # its non-company companion: non_company_domains_YYYY-MM-DD.xlsx
+REPORT_PREFIX = "iai_company_domains_"  # default report name: iai_company_domains_YYYY-MM-DD.xlsx
+NON_COMPANY_PREFIX = "iai_non_company_domains_"  # its non-company companion: iai_non_company_domains_YYYY-MM-DD.xlsx
+# Names of reports from before the iai_/i3_ prefixes; still found as the previous report.
+LEGACY_PREFIXES = {"company_domains_": "non_company_domains_"}  # company prefix -> non-company prefix
 OVERRIDE_CATEGORIES = {
     "company",
     "academic",
@@ -167,7 +169,7 @@ BRISTOL_SHEET = "UoB (Isambard-AI) projects"
 ISAMBARD3_OFFERING_NAME = "Isambard 3"
 ISAMBARD3_ORGANISATION = "University of Bristol (Isambard 3)"
 ISAMBARD3_SHEET = "UoB (Isambard 3) projects"
-ISAMBARD3_PREFIX = "isambard3_domains_"  # isambard3_domains_YYYY-MM-DD.xlsx
+ISAMBARD3_PREFIX = "i3_domains_"  # i3_domains_YYYY-MM-DD.xlsx
 # Organisations/projects listed in a sheet cell, most-used first; the rest is
 # summarised as "(+N more)" (project_count has the full number, and the projects
 # sheets list every project).
@@ -259,9 +261,10 @@ def load_overrides(path: Path) -> dict[str, dict]:
 
 
 def non_company_path(company_path: Path) -> Path:
-    """The non-company workbook written alongside a company report."""
-    if company_path.name.startswith(REPORT_PREFIX):
-        return company_path.with_name(NON_COMPANY_PREFIX + company_path.name.removeprefix(REPORT_PREFIX))
+    """The non-company workbook written alongside a company report (current or legacy name)."""
+    for prefix, non_company_prefix in {REPORT_PREFIX: NON_COMPANY_PREFIX, **LEGACY_PREFIXES}.items():
+        if company_path.name.startswith(prefix):
+            return company_path.with_name(non_company_prefix + company_path.name.removeprefix(prefix))
     return company_path.with_stem(company_path.stem + "_non_company")
 
 
@@ -273,16 +276,20 @@ def isambard3_path(company_path: Path) -> Path:
 
 
 def find_previous_report(output: Path) -> Path | None:
-    """The most recent dated company report next to output, other than output itself."""
+    """The most recent dated company report next to output, other than output itself.
+
+    Reports with a legacy name count too; on the same date the current name wins.
+    """
     dated = []
-    for path in output.parent.glob(f"{REPORT_PREFIX}????-??-??.xlsx"):
-        try:
-            report_date = date.fromisoformat(path.stem.removeprefix(REPORT_PREFIX))
-        except ValueError:
-            continue
-        if path.resolve() != output.resolve():
-            dated.append((report_date, path))
-    return max(dated)[1] if dated else None
+    for current, prefix in [(True, REPORT_PREFIX), *((False, p) for p in LEGACY_PREFIXES)]:
+        for path in output.parent.glob(f"{prefix}????-??-??.xlsx"):
+            try:
+                report_date = date.fromisoformat(path.stem.removeprefix(prefix))
+            except ValueError:
+                continue
+            if path.resolve() != output.resolve():
+                dated.append((report_date, current, path))
+    return max(dated)[2] if dated else None
 
 
 def load_previous_report(path: Path) -> dict[str, str]:
@@ -863,7 +870,8 @@ def main():
     parser.add_argument(
         "--output",
         help=f"Path to write the company .xlsx report to (default: {REPORT_PREFIX}YYYY-MM-DD.xlsx, today's date); "
-        f"the non-company workbook goes next to it ({NON_COMPANY_PREFIX}YYYY-MM-DD.xlsx, or <name>_non_company.xlsx)",
+        f"the non-company and Isambard 3 workbooks go next to it ({NON_COMPANY_PREFIX}YYYY-MM-DD.xlsx and "
+        f"{ISAMBARD3_PREFIX}YYYY-MM-DD.xlsx, or <name>_non_company.xlsx and <name>_isambard3.xlsx)",
     )
     parser.add_argument(
         "--include-emails",
@@ -881,7 +889,8 @@ def main():
         "--previous",
         type=Path,
         help="Earlier company report to compare with for the 'new' column; its non-company workbook is read "
-        f"too if it exists (default: the most recent earlier {REPORT_PREFIX}YYYY-MM-DD.xlsx next to the output)",
+        f"too if it exists (default: the most recent earlier {REPORT_PREFIX}YYYY-MM-DD.xlsx, or older "
+        f"{', '.join(LEGACY_PREFIXES)}YYYY-MM-DD.xlsx, next to the output)",
     )
     parser.add_argument(
         "--no-previous",

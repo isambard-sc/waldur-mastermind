@@ -2,4 +2,6 @@
 edugain_scopes.json
 company_domains_*.xlsx
 non_company_domains_*.xlsx
-isambard3_domains_*.xlsx
+iai_company_domains_*.xlsx
+iai_non_company_domains_*.xlsx
+i3_domains_*.xlsx

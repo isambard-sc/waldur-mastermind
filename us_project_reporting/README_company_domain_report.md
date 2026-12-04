@@ -50,8 +50,8 @@ WALDUR_TOKEN=<staff token> uv run company_domain_report.py
 - Run it as `uv run company_domain_report.py`, not `uv run python ...`. Inside a
   checkout of the main project, `uv run python` picks up the project's own
   `pyproject.toml` and tries to build its dependencies.
-- It writes `company_domains_YYYY-MM-DD.xlsx`,
-  `non_company_domains_YYYY-MM-DD.xlsx` and `isambard3_domains_YYYY-MM-DD.xlsx`
+- It writes `iai_company_domains_YYYY-MM-DD.xlsx`,
+  `iai_non_company_domains_YYYY-MM-DD.xlsx` and `i3_domains_YYYY-MM-DD.xlsx`
   in the current directory (today's date, so two runs in one month do not
   overwrite each other). Progress and a summary
   go to stderr.
@@ -259,7 +259,7 @@ one set of columns, the projects sheets share theirs, and so do the monthly
 and by-month sheets. In each workbook the second sheet holds the projects of one
 large organisation, and the third holds every other project.
 
-| Company workbook (`company_domains_*.xlsx`) | Non-company workbook (`non_company_domains_*.xlsx`) | Isambard 3 workbook (`isambard3_domains_*.xlsx`) |
+| Company workbook (`iai_company_domains_*.xlsx`) | Non-company workbook (`iai_non_company_domains_*.xlsx`) | Isambard 3 workbook (`i3_domains_*.xlsx`) |
 |---|---|---|
 | Company domains | Non-company domains | Domains |
 | Sovereign AI (projects) | UoB (Isambard-AI) projects | UoB (Isambard 3) projects |
@@ -440,8 +440,10 @@ unit (e.g. `node_hours`).
 
 1. **Run the script** with a staff token. It saves the two dated workbooks and
    automatically compares them with the most recent earlier dated
-   `company_domains_*.xlsx` in the same folder, and the
-   `non_company_domains_*.xlsx` of the same date if there is one. Use
+   `iai_company_domains_*.xlsx` in the same folder, and the
+   `iai_non_company_domains_*.xlsx` of the same date if there is one. Reports
+   from before the `iai_` prefix (`company_domains_*.xlsx` and
+   `non_company_domains_*.xlsx`) are found too. Use
    `--previous FILE` (a company report) to choose a different baseline, or
    `--no-previous` to skip the comparison. Reports from before the split, which
    had an Excluded sheet instead of a second workbook, still work as a baseline.
@@ -473,7 +475,7 @@ maintain it, and last month's report already records what is new.
 |--------|--------|
 | `--token TOKEN` | Waldur API token (or `WALDUR_TOKEN`, or typed at a prompt). |
 | `--base-url URL` | API base URL (default `https://portal-api.isambard.ac.uk`, or `WALDUR_BASE_URL`). |
-| `--output FILE` | Company workbook path (default `company_domains_YYYY-MM-DD.xlsx`). The non-company workbook goes next to it as `non_company_domains_YYYY-MM-DD.xlsx`, or `<name>_non_company.xlsx` for other names. |
+| `--output FILE` | Company workbook path (default `iai_company_domains_YYYY-MM-DD.xlsx`). The other two go next to it as `iai_non_company_domains_YYYY-MM-DD.xlsx` and `i3_domains_YYYY-MM-DD.xlsx`, or `<name>_non_company.xlsx` and `<name>_isambard3.xlsx` for other names. |
 | `--include-emails` | Add individual emails (and cluster usernames on the Unmatched sheet). Off by default. |
 | `--overrides FILE` | Overrides CSV (default `domain_overrides.csv` next to the script). |
 | `--previous FILE` | Company report to compare against for the `new` column; its non-company workbook is read too if it exists. |
@@ -689,4 +691,4 @@ per-user TOTAL: they should match.
 | `domain_overrides.csv` | Manual domain decisions. Commit changes. |
 | `verify_usage_totals.py` | Cross-check against allocation-level usage. Imports helpers from the report script, so keep them together. |
 | `edugain_scopes.json` | Generated cache of eduGAIN scopes. Not committed. |
-| `company_domains_YYYY-MM-DD.xlsx`, `non_company_domains_YYYY-MM-DD.xlsx`, `isambard3_domains_YYYY-MM-DD.xlsx` | Generated reports. Not committed. |
+| `iai_company_domains_YYYY-MM-DD.xlsx`, `iai_non_company_domains_YYYY-MM-DD.xlsx`, `i3_domains_YYYY-MM-DD.xlsx` | Generated reports. Not committed. |
