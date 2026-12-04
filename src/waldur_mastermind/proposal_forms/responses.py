@@ -328,6 +328,15 @@ def relabelled(response, labels) -> dict | None:
     return {"question_labels": question_labels, "question_order": question_order}
 
 
+def responses_to_relabel(survey_id, labels) -> int:
+    """How many stored answers to a survey relabel_survey_responses would
+    change: for Check, which offers Sync for them. Reads only."""
+    stored = models.FormStepResponse.objects.filter(survey_id=survey_id).only(
+        "question_labels", "question_order"
+    )
+    return sum(1 for response in stored.iterator() if relabelled(response, labels))
+
+
 def relabel_survey_responses(survey_id, labels) -> int:
     """Give the stored answers to a survey its current labels (after Sync
     has read it). Only the labels and their order change: not the answers,
@@ -343,7 +352,7 @@ def relabel_survey_responses(survey_id, labels) -> int:
 
 
 def _answers(data) -> dict:
-    return {k: v for k, v in (data or {}).items() if k not in client.HIDDEN_FIELD_KEYS}
+    return {k: v for k, v in (data or {}).items() if k not in client.NOT_ANSWER_KEYS}
 
 
 def apply_response(record: dict) -> str:
@@ -447,7 +456,9 @@ def apply_response(record: dict) -> str:
                 transaction.on_commit(lambda: write_identity(response_id, identity))
 
         answers = _answers(record.get("data"))
-        if is_current and current.raw_response == answers:
+        # Compared without what is not an answer: a response stored before
+        # Waldur left something out (welcomeCard) is still the same answers.
+        if is_current and _answers(current.raw_response) == answers:
             # The answers stand, but their labels may have been missing (a
             # question added before the last Sync): give them those now.
             changes = relabelled(current, labels)

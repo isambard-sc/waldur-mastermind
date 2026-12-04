@@ -9,9 +9,12 @@ minimum and maximum spend. The awarding portal (AIRR) sets it on a
 ## The profile
 
 - Each entry applies from its `from` date until the day before the next
-  entry's; the last runs to the award's end date.
+  entry's; the last runs to the award's last day. Waldur end dates are
+  exclusive (a project has expired once `end_date <= today`), so an award's
+  last day is the day before its end date: a period's `to` is always its
+  last usable day.
 - Amounts are in the award's allocation units, and dates fall within the
-  award.
+  award: no entry starts on or after its end date.
 - A control an entry leaves out does not apply in its period. Nothing
   carries over from an earlier entry. An entry with neither control means
   "no controls from this date".
@@ -43,6 +46,36 @@ has ended too.
 The site uses the controls it holds when they act: a new cap applies at
 the next limit sync, and a period's forfeit is worked out from the
 minimums as they stand when it ends.
+
+## A call's default profile
+
+A call can give its awards a starting profile
+(`CallSpendProfileDefault`, set by those who manage the call through
+`GET`/`PUT`/`DELETE /api/openportal-call-spend-profiles/<call_uuid>/`). It is
+the shape HomePort's percentage editor uses: a number of equal periods
+(`count`, 1 to 24), and each period's minimum and maximum as a percentage of
+the awarded amount (`minimums`, `maximums`; empty for none). Each list adds
+up to no more than 100, and no minimum is above its maximum.
+
+When the awarding portal creates an award for a project awarded from the
+call (`remote_project_service.get_or_create_remote_project`), the default
+is worked out with the editor's arithmetic
+(`spend_profiles.call_default_profile`): the days the award can be used,
+from its start date to the day before its end date, are divided into
+`count` equal periods, and each control is its percentage of
+the award's allocation, to hundredths, in its units. The result is the
+award's own, ordinary profile: changing the call's default, or the award's
+allocation, does not change it, and the allocator edits it like any other.
+
+It is not applied, and the award is created without a profile for the
+allocator to set by hand, when:
+
+- the award has no start date, end date or allocation;
+- its first period would already have ended (the edit rules would fix that
+  period at once, and its minimum would be charged);
+- working it out fails for any other reason.
+
+Each of these is logged. An award that exists already is never given one.
 
 ## The rules both portals agree
 

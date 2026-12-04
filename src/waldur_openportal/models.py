@@ -602,20 +602,25 @@ class RemoteAllocation(
         (RemoteProject.identifier, looked up with destination). Moving only the
         allocation would have the next sync miss the record and create a
         duplicate award without its history, so both move together - and not
-        at all if another award record already holds the new identifier.
+        at all if another live award record already holds the new identifier.
+
+        A deleted award holding it gives it up: the site has moved this award
+        onto the project the deleted one was on, and the deleted one will not
+        be updated again. It keeps the identifier it had, renamed to
+        <identifier>_deleted_<id> (RemoteProject.release_identifier), so the
+        record still says which project it was.
         """
         remote_project = getattr(self, "remote_project", None)
 
+        holders = []
         if remote_project is not None and remote_project.identifier is not None:
-            clash = (
+            holders = list(
                 RemoteProject.objects.filter(
                     destination=remote_project.destination,
                     identifier=str(new_identifier),
-                )
-                .exclude(pk=remote_project.pk)
-                .exists()
+                ).exclude(pk=remote_project.pk)
             )
-            if clash:
+            if any(h.state != RemoteProjectState.DELETED for h in holders):
                 raise ValueError(
                     f"Cannot change remote project identifier of {self} from "
                     f"{old_identifier} to {new_identifier}: another award to "
@@ -627,6 +632,8 @@ class RemoteAllocation(
         )
 
         with transaction.atomic():
+            for holder in holders:
+                holder.release_identifier(taken_by=remote_project)
             self.remote_project_identifier = str(new_identifier)
             self.save(update_fields=["remote_project_identifier"])
             if remote_project is not None and remote_project.identifier == str(
@@ -3417,6 +3424,29 @@ class RemoteProject(core_models.UuidMixin, models.Model):
     def has_pending_change(self) -> bool:
         return self.pending_details is not None or self.pending_allocation is not None
 
+    @staticmethod
+    def released_identifier(identifier: str, pk: int) -> str:
+        """What a deleted award's identifier becomes when it gives it up:
+        still readable, still a valid identifier, and unique to the record."""
+        return f"{identifier}_deleted_{pk}"
+
+    def release_identifier(self, taken_by=None) -> None:
+        """Give this deleted award's identifier up to the award the site has
+        moved onto its project, recording which."""
+        old = self.identifier
+        self.identifier = self.released_identifier(old, self.pk)
+        RemoteProject.objects.filter(pk=self.pk).update(identifier=self.identifier)
+        RemoteProjectAuditEntry.objects.create(
+            remote_project=self,
+            event_type=RemoteProjectAuditEventType.STATE_CHANGED,
+            note=(
+                f"Identifier {old} released to "
+                + (f"award #{taken_by.pk}" if taken_by is not None else "another award")
+                + f", which the site has moved onto that project; this deleted "
+                f"award is now {self.identifier}."
+            ),
+        )
+
     def get_destination(self) -> openportal.Destination:
         return openportal.Destination(self.destination)
 
@@ -4077,10 +4107,51 @@ class AwardForfeit(models.Model):
 
     class Meta:
         unique_together = ("managed_project", "period_from")
-        ordering = ["managed_project", "date"]
+        ordering = ["managed_project", "date", "id"]
         verbose_name = _("Award forfeit")
 
     def __str__(self) -> str:
         return (
             f"{self.managed_project} forfeit {self.amount} {self.units} on {self.date}"
         )
+
+
+class CallSpendProfileDefault(models.Model):
+    """The spend profile an award made from a call starts with, as
+    percentages of the awarded amount over a number of equal periods (the
+    shape HomePort's percentage editor uses).
+
+    Worked out into an ordinary, absolute profile when the award is created
+    (spend_profiles.call_default_profile), from the award's start and end
+    dates and its allocation; from then on the award's profile has no link
+    to this, and is changed like any other.
+    """
+
+    call = models.OneToOneField(
+        "proposal.Call",
+        on_delete=models.CASCADE,
+        related_name="openportal_spend_profile_default",
+    )
+    count = models.PositiveSmallIntegerField(
+        help_text=_("How many equal-length periods the award is divided into.")
+    )
+    minimums = models.JSONField(
+        default=list,
+        blank=True,
+        help_text=_(
+            "Each period's minimum, as a percentage of the awarded amount; "
+            "empty for no minimums."
+        ),
+    )
+    maximums = models.JSONField(
+        default=list,
+        blank=True,
+        help_text=_(
+            "Each period's maximum, as a percentage of the awarded amount; "
+            "empty for no maximums."
+        ),
+    )
+    modified = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Default spend profile for call {self.call_id}"
